@@ -93,6 +93,15 @@ type session struct {
 	done     bool
 	err      error
 	stderr   *tailBuffer
+
+	// seekable (VOD) mode, see vod.go
+	plan     *vodPlan
+	input    string
+	info     mediaInfo
+	jobMu    sync.Mutex
+	job      *vodJob
+	lastReq  int
+	restarts map[int]int
 }
 
 // New creates a manager and starts its idle-session janitor.
@@ -200,6 +209,18 @@ func (s *session) stop() {
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
+	s.jobMu.Lock()
+	if s.job != nil {
+		if s.job.stopped {
+			_ = resumeProc(s.job.cmd.Process)
+		}
+		s.job.cancel()
+		if s.job.cmd.Process != nil {
+			_ = s.job.cmd.Process.Kill()
+		}
+		s.job = nil
+	}
+	s.jobMu.Unlock()
 	_ = os.RemoveAll(s.dir)
 }
 
@@ -518,6 +539,23 @@ func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			item["error"] = err.Error()
 		}
+		if s.plan != nil {
+			item["seekable"] = true
+			item["plan_segments"] = len(s.plan.segs)
+			item["plan_duration"] = int(s.plan.duration)
+			s.jobMu.Lock()
+			if s.job != nil {
+				item["job_start"] = s.job.start
+				item["job_paused"] = s.job.stopped
+				item["job_done"] = s.job.done
+				if s.job.err != nil {
+					item["job_error"] = s.job.err.Error()
+				}
+				item["ffmpeg_stderr"] = tailOf(s.job.stderr.String(), 3500)
+			}
+			item["last_requested"] = s.lastReq
+			s.jobMu.Unlock()
+		}
 		list = append(list, item)
 	}
 	m.reqMu.Lock()
@@ -557,6 +595,13 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 		return
 	}
 	s.touch()
+
+	if s.plan != nil {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.plan.playlist())
+		return
+	}
 
 	deadline := time.Now().Add(m.cfg.StartTimeout)
 	playlist := filepath.Join(s.dir, "index.m3u8")
@@ -603,6 +648,17 @@ func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string
 		return
 	}
 	s.touch()
+
+	if s.plan != nil {
+		base := strings.TrimSuffix(path.Base(name), ".ts")
+		n, err := strconv.Atoi(base)
+		if err != nil || !strings.HasPrefix(name, "seg/") {
+			http.NotFound(w, r)
+			return
+		}
+		m.vodServe(w, r, s, n)
+		return
+	}
 
 	name = strings.TrimPrefix(path.Clean("/"+name), "/")
 	if name == "" || strings.Contains(name, "..") {
@@ -694,7 +750,53 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		return nil, err
 	}
 
-	info := probe(bin, input)
+	var (
+		info mediaInfo
+		idx  *mkvIndex
+		ierr error
+		wg   sync.WaitGroup
+	)
+	wantSeek := strings.ToLower(os.Getenv("FFHLS_SEEK")) != "off"
+	wg.Add(2)
+	go func() { defer wg.Done(); info = probe(bin, input) }()
+	go func() {
+		defer wg.Done()
+		if !wantSeek {
+			ierr = errors.New("disabled")
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		idx, ierr = fetchMkvIndex(ctx, input)
+	}()
+	wg.Wait()
+
+	if ierr == nil && idx != nil {
+		plan := buildPlan(idx.keyframes, idx.duration, vodTargetSeconds)
+		gctx, gcancel := context.WithCancel(context.Background())
+		s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
+			lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
+			plan: plan, input: input, info: info}
+		log.Printf("ffhls: seekable %s index=%d: %d segments, %.0fs, video=%q audio=%q",
+			hash, index, len(plan.segs), plan.duration, info.video, info.audioCodec(audio))
+		s.jobMu.Lock()
+		err := m.startJob(s, 0)
+		s.jobMu.Unlock()
+		if err != nil {
+			gcancel()
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+		go m.vodGovernor(s, gctx)
+		m.mu.Lock()
+		m.sessions[hash] = s
+		m.mu.Unlock()
+		return s, nil
+	}
+	if wantSeek {
+		log.Printf("ffhls: %s has no usable index (%v); streaming without seeking", hash, ierr)
+	}
+
 	args := m.buildArgs(input, info, audio)
 
 	ctx, cancel := context.WithCancel(context.Background())

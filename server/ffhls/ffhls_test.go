@@ -292,3 +292,128 @@ func TestDownloadsFFmpegWhenMissing(t *testing.T) {
 		t.Fatalf("echo after download = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+var startRe = regexp.MustCompile(`start: (\d+\.\d+)`)
+
+func startOf(t *testing.T, ffmpeg, file string) float64 {
+	out, _ := exec.Command(ffmpeg, "-hide_banner", "-nostdin", "-i", file).CombinedOutput()
+	m := startRe.FindStringSubmatch(string(out))
+	if m == nil {
+		t.Fatalf("no start in:\n%s", out)
+	}
+	var s float64
+	fmt.Sscan(m[1], &s)
+	return s
+}
+
+func TestSeekableMatroska(t *testing.T) {
+	seekCase(t, []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p"})
+}
+
+// old video codecs are re-encoded, the cut points then come from forced keyframes
+func TestSeekableMatroskaReencode(t *testing.T) {
+	seekCase(t, []string{"-c:v", "mpeg4", "-q:v", "5", "-g", "50"})
+}
+
+func seekCase(t *testing.T, video []string) {
+	ffmpeg := ffmpegOrSkip(t)
+	tmp := t.TempDir()
+	sample := filepath.Join(tmp, "long.mkv")
+	sargs := []string{"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=duration=120:size=320x240:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=120:sample_rate=48000"}
+	sargs = append(sargs, video...)
+	sargs = append(sargs, "-c:a", "ac3", "-b:a", "192k", sample)
+	if b, err := exec.Command(ffmpeg, sargs...).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v\n%s", err, b)
+	}
+	srv, m := fakeServer(t, sample)
+	base := srv.URL + "/gst/" + testHash + "/"
+
+	code, pl := get(t, base+"master.m3u8?index=1&audio=0")
+	if code != 200 {
+		t.Fatalf("master %d: %s", code, pl)
+	}
+	if !bytes.Contains(pl, []byte("#EXT-X-ENDLIST")) || !bytes.Contains(pl, []byte("PLAYLIST-TYPE:VOD")) {
+		t.Fatalf("not a complete VOD playlist:\n%s", pl)
+	}
+	var names []string
+	var total float64
+	for _, line := range strings.Split(string(pl), "\n") {
+		if strings.HasPrefix(line, "#EXTINF:") {
+			var d float64
+			fmt.Sscan(strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ","), &d)
+			total += d
+		} else if strings.HasPrefix(line, "seg/") {
+			names = append(names, line)
+		}
+	}
+	if total < 118 || total > 122 || len(names) < 15 {
+		t.Fatalf("playlist total %.1fs with %d segments", total, len(names))
+	}
+	t.Logf("playlist: %d segments, %.1fs", len(names), total)
+
+	// expected start time of segment i from the playlist
+	starts := make([]float64, len(names))
+	{
+		acc := 0.0
+		i := 0
+		for _, line := range strings.Split(string(pl), "\n") {
+			if strings.HasPrefix(line, "#EXTINF:") {
+				var d float64
+				fmt.Sscan(strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ","), &d)
+				starts[i] = acc
+				acc += d
+				i++
+			}
+		}
+	}
+
+	check := func(i int) {
+		t.Helper()
+		code, seg := get(t, base+names[i])
+		if code != 200 || len(seg) == 0 {
+			t.Fatalf("segment %d: status %d len %d", i, code, len(seg))
+		}
+		f := filepath.Join(tmp, fmt.Sprintf("s%d.ts", i))
+		if err := os.WriteFile(f, seg, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		info := probeFile(t, ffmpeg, f)
+		if info.video != "h264" || len(info.audios) == 0 || info.audios[0] != "aac" {
+			t.Fatalf("segment %d codecs: %v %v", i, info.video, info.audios)
+		}
+		st := startOf(t, ffmpeg, f)
+		if st < starts[i]-0.6 || st > starts[i]+0.6 {
+			t.Fatalf("segment %d starts at %.2f, playlist says %.2f", i, st, starts[i])
+		}
+		t.Logf("segment %d ok: start %.2f (plan %.2f), %d bytes", i, st, starts[i], len(seg))
+	}
+
+	check(0)
+	check(1)
+	check(2)
+	n := len(names)
+	check(n - 5) // jump far ahead
+	check(n - 4)
+	check(n - 3)
+	check(3) // jump back
+	check(4)
+	check(n / 2) // jump to the middle
+	check(n/2 + 1)
+	check(n - 1) // the last one
+
+	// normal playback from the start: ffmpeg gets paused when far ahead and resumed later
+	for i := 0; i < n; i++ {
+		code, seg := get(t, base+names[i])
+		if code != 200 || len(seg) < 1000 {
+			t.Fatalf("sequential segment %d: status %d len %d", i, code, len(seg))
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if code, _ := get(t, base+"seg/99999.ts"); code != 404 {
+		t.Errorf("out of range segment = %d, want 404", code)
+	}
+	_ = m
+}
