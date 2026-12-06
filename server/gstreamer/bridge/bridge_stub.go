@@ -26,6 +26,7 @@ func SetupRoute(route gin.IRouter) {
 	}
 	route.GET("/gst/echo", gin.WrapF(manager.Echo))
 	route.GET("/gst/remove", gin.WrapF(manager.RemoveHandler))
+	route.GET("/gst/status", gin.WrapF(manager.Status))
 	route.GET("/gst/:hash/master.m3u8", func(c *gin.Context) {
 		manager.Master(c.Writer, c.Request, c.Param("hash"))
 	})

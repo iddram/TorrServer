@@ -470,6 +470,38 @@ func (m *Manager) Echo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Status answers /gst/status with the state of every transcoding session; it is
+// meant for finding out why a stream stops.
+func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	all := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		all = append(all, s)
+	}
+	m.mu.Unlock()
+	list := []map[string]any{}
+	for _, s := range all {
+		done, err := s.finished()
+		segs := 0
+		if ents, derr := os.ReadDir(filepath.Join(s.dir, "seg")); derr == nil {
+			segs = len(ents)
+		}
+		s.mu.Lock()
+		idle := time.Since(s.lastUsed).Round(time.Second).String()
+		s.mu.Unlock()
+		item := map[string]any{
+			"hash": s.hash, "index": s.index, "audio": s.audio,
+			"done": done, "segments": segs, "idle": idle,
+			"ffmpeg_stderr": s.stderr.String(),
+		}
+		if err != nil {
+			item["error"] = err.Error()
+		}
+		list = append(list, item)
+	}
+	writeJSON(w, map[string]any{"sessions": list})
+}
+
 // RemoveHandler answers /gst/remove?hash=
 func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
 	hash := r.URL.Query().Get("hash")
