@@ -382,9 +382,27 @@ func (m *Manager) Echo(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-version").Output()
+	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-version").CombinedOutput()
 	if err != nil {
-		http.Error(w, `{"error":"ffmpeg does not run"}`, http.StatusServiceUnavailable)
+		detail := strings.TrimSpace(string(out))
+		if len(detail) > 500 {
+			detail = detail[:500]
+		}
+		var st string
+		if fi, serr := os.Stat(bin); serr == nil {
+			st = fmt.Sprintf("size=%d mode=%v", fi.Size(), fi.Mode())
+		} else {
+			st = serr.Error()
+		}
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{
+			"error":  "ffmpeg does not run",
+			"path":   bin,
+			"stat":   st,
+			"goarch": runtime.GOARCH,
+			"goos":   runtime.GOOS,
+			"cause":  err.Error(),
+			"output": detail,
+		})
 		return
 	}
 	version := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
