@@ -793,6 +793,30 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		m.mu.Unlock()
 		return s, nil
 	}
+	// No keyframe index (AVI, MP4, Matroska without Cues). When the video is re-encoded
+	// anyway, keyframes can be forced on a fixed grid and the file cut accordingly.
+	if wantSeek && info.duration > 30 && m.videoMode(info) == "h264" {
+		plan := gridPlan(info.duration, vodTargetSeconds)
+		gctx, gcancel := context.WithCancel(context.Background())
+		s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
+			lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
+			plan: plan, input: input, info: info}
+		log.Printf("ffhls: seekable (grid) %s index=%d: %d segments, %.0fs, video=%q audio=%q (%v)",
+			hash, index, len(plan.segs), plan.duration, info.video, info.audioCodec(audio), ierr)
+		s.jobMu.Lock()
+		err := m.startJob(s, 0)
+		s.jobMu.Unlock()
+		if err != nil {
+			gcancel()
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+		go m.vodGovernor(s, gctx)
+		m.mu.Lock()
+		m.sessions[hash] = s
+		m.mu.Unlock()
+		return s, nil
+	}
 	if wantSeek {
 		log.Printf("ffhls: %s has no usable index (%v); streaming without seeking", hash, ierr)
 	}
@@ -905,8 +929,9 @@ func fixPlaylist(data []byte) []byte {
 // ---------------------------------------------------------------- probing
 
 type mediaInfo struct {
-	video  string
-	audios []string
+	video    string
+	audios   []string
+	duration float64 // seconds, 0 if unknown
 }
 
 func (i mediaInfo) audioCodec(n int) string {
@@ -929,8 +954,16 @@ func probe(bin, input string) mediaInfo {
 	return parseProbe(string(out))
 }
 
+var probeDurRe = regexp.MustCompile(`Duration: (\d+):(\d+):(\d+(?:\.\d+)?)`)
+
 func parseProbe(out string) mediaInfo {
 	var info mediaInfo
+	if d := probeDurRe.FindStringSubmatch(out); d != nil {
+		h, _ := strconv.ParseFloat(d[1], 64)
+		m, _ := strconv.ParseFloat(d[2], 64)
+		sec, _ := strconv.ParseFloat(d[3], 64)
+		info.duration = h*3600 + m*60 + sec
+	}
 	for _, m := range streamRe.FindAllStringSubmatch(out, -1) {
 		switch m[1] {
 		case "Video":

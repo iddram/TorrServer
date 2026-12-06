@@ -38,6 +38,23 @@ type vodPlan struct {
 	segs     []vodSeg
 	duration float64
 	kf       []float64 // all keyframe times, sorted
+	grid     bool      // fixed-length segments, keyframes forced by the encoder
+}
+
+// gridPlan splits the duration into equal segments (video is re-encoded, so cuts are free).
+func gridPlan(duration, step float64) *vodPlan {
+	p := &vodPlan{duration: duration, grid: true}
+	for t := 0.0; t < duration-0.5; t += step {
+		end := t + step
+		if end > duration || duration-end < 0.5 {
+			end = duration
+		}
+		p.segs = append(p.segs, vodSeg{start: t, end: end})
+		if end >= duration {
+			break
+		}
+	}
+	return p
 }
 
 // seekMargin says how far after a keyframe to aim -ss. The demuxer needs some room
@@ -457,12 +474,16 @@ func (m *Manager) jobArgs(s *session, start int) []string {
 	// cut points relative to the seek position; slightly early so that the keyframe
 	// that starts a planned segment is the one that triggers the cut
 	var cuts []string
-	for i := start + 1; i < len(plan.segs); i++ {
-		cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
+	if !plan.grid {
+		for i := start + 1; i < len(plan.segs); i++ {
+			cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
+		}
 	}
 	if m.videoMode(s.info) == "h264" {
 		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-sc_threshold", "0")
-		if len(cuts) > 0 {
+		if plan.grid {
+			args = append(args, "-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%g)", vodTargetSeconds))
+		} else if len(cuts) > 0 {
 			args = append(args, "-force_key_frames", strings.Join(cuts, ","))
 		}
 	} else {
@@ -480,7 +501,9 @@ func (m *Manager) jobArgs(s *session, start int) []string {
 	args = append(args, "-f", "segment", "-segment_format", "mpegts",
 		"-segment_start_number", strconv.Itoa(start), "-reset_timestamps", "0",
 		"-muxdelay", "0", "-muxpreload", "0")
-	if len(cuts) > 0 {
+	if plan.grid {
+		args = append(args, "-segment_time", fmt.Sprintf("%g", vodTargetSeconds), "-segment_time_delta", "0.05")
+	} else if len(cuts) > 0 {
 		args = append(args, "-segment_times", strings.Join(cuts, ","))
 	}
 	args = append(args, "seg/%05d.ts")

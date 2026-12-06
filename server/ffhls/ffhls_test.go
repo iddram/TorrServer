@@ -307,18 +307,33 @@ func startOf(t *testing.T, ffmpeg, file string) float64 {
 }
 
 func TestSeekableMatroska(t *testing.T) {
-	seekCase(t, []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p"})
+	seekCase(t, "mkv", []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p"})
+}
+
+// no keyframe index to read: fixed grid with forced keyframes
+func TestSeekableAVIGrid(t *testing.T) {
+	seekCase(t, "avi", []string{"-c:v", "mpeg4", "-q:v", "5", "-g", "50"})
+}
+
+func TestParseDuration(t *testing.T) {
+	info := parseProbe("  Duration: 01:56:33.20, start: 0.000000, bitrate: 5000 kb/s\n  Stream #0:0: Video: mpeg4, yuv420p, 688x384\n")
+	if info.duration < 6993 || info.duration > 6993.5 {
+		t.Fatalf("duration = %v", info.duration)
+	}
+	if parseProbe("Duration: N/A, bitrate: N/A").duration != 0 {
+		t.Fatal("N/A duration must be 0")
+	}
 }
 
 // old video codecs are re-encoded, the cut points then come from forced keyframes
 func TestSeekableMatroskaReencode(t *testing.T) {
-	seekCase(t, []string{"-c:v", "mpeg4", "-q:v", "5", "-g", "50"})
+	seekCase(t, "mkv", []string{"-c:v", "mpeg4", "-q:v", "5", "-g", "50"})
 }
 
-func seekCase(t *testing.T, video []string) {
+func seekCase(t *testing.T, ext string, video []string) {
 	ffmpeg := ffmpegOrSkip(t)
 	tmp := t.TempDir()
-	sample := filepath.Join(tmp, "long.mkv")
+	sample := filepath.Join(tmp, "long."+ext)
 	sargs := []string{"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc=duration=120:size=320x240:rate=25",
 		"-f", "lavfi", "-i", "sine=frequency=440:duration=120:sample_rate=48000"}
