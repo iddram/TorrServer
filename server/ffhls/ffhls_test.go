@@ -37,7 +37,7 @@ func TestBuildArgs(t *testing.T) {
 	m := New(Config{BaseURL: func() string { return "http://x" }})
 	defer m.Stop()
 	args := strings.Join(m.buildArgs("in", mediaInfo{video: "h264", audios: []string{"ac3"}}, 0), " ")
-	for _, want := range []string{"-c:v copy", "-c:a aac", "-ac 2", "-hls_segment_type fmp4"} {
+	for _, want := range []string{"-c:v copy", "-c:a aac", "-ac 2", "-hls_segment_type mpegts"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("args lack %q: %s", want, args)
 		}
@@ -98,9 +98,6 @@ func fakeServer(t *testing.T, sample string) (*httptest.Server, *Manager) {
 	mux.HandleFunc("GET /gst/{hash}/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
 		m.Master(w, r, r.PathValue("hash"))
 	})
-	mux.HandleFunc("GET /gst/{hash}/init.mp4", func(w http.ResponseWriter, r *http.Request) {
-		m.File(w, r, r.PathValue("hash"), "init.mp4")
-	})
 	mux.HandleFunc("GET /gst/{hash}/seg/{name...}", func(w http.ResponseWriter, r *http.Request) {
 		m.File(w, r, r.PathValue("hash"), "seg/"+r.PathValue("name"))
 	})
@@ -135,8 +132,8 @@ func runCase(t *testing.T, name string, sampleArgs []string, wantVideo, wantAudi
 	if code != 200 {
 		t.Fatalf("master status %d: %s", code, pl)
 	}
-	if !bytes.Contains(pl, []byte("#EXT-X-MAP")) {
-		t.Fatalf("playlist has no init map:\n%s", pl)
+	if !bytes.Contains(pl, []byte("seg/")) {
+		t.Fatalf("playlist does not point into seg/:\n%s", pl)
 	}
 
 	// wait until ffmpeg finished so that the playlist is complete
@@ -150,22 +147,17 @@ func runCase(t *testing.T, name string, sampleArgs []string, wantVideo, wantAudi
 
 	// download exactly what a player would: init + every listed segment
 	var all bytes.Buffer
-	mapRe := regexp.MustCompile(`URI="([^"]+)"`)
-	mm := mapRe.FindSubmatch(pl)
-	if mm == nil {
-		t.Fatal("no MAP uri")
-	}
-	code, init := get(t, base+string(mm[1]))
-	if code != 200 || len(init) == 0 {
-		t.Fatalf("init status %d len %d", code, len(init))
-	}
-	all.Write(init)
 	segs := 0
+	seen := map[string]bool{}
 	for _, line := range strings.Split(string(pl), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if seen[line] {
+			t.Fatalf("segment %s listed twice:\n%s", line, pl)
+		}
+		seen[line] = true
 		code, seg := get(t, base+line)
 		if code != 200 || len(seg) == 0 {
 			t.Fatalf("segment %s status %d len %d", line, code, len(seg))
@@ -177,7 +169,7 @@ func runCase(t *testing.T, name string, sampleArgs []string, wantVideo, wantAudi
 		t.Fatalf("only %d segments for a 14 s clip with 4 s segments", segs)
 	}
 
-	out := filepath.Join(tmp, "result.mp4")
+	out := filepath.Join(tmp, "result.ts")
 	if err := os.WriteFile(out, all.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -198,8 +190,8 @@ func runCase(t *testing.T, name string, sampleArgs []string, wantVideo, wantAudi
 	if code, _ := get(t, srv.URL+"/gst/remove?hash="+testHash); code != 200 {
 		t.Errorf("remove status %d", code)
 	}
-	if code, _ := get(t, base+"init.mp4"); code != 404 {
-		t.Errorf("after remove init.mp4 status = %d, want 404", code)
+	if code, _ := get(t, base+"seg/00000.ts"); code != 404 {
+		t.Errorf("after remove segment status = %d, want 404", code)
 	}
 	_ = m
 }

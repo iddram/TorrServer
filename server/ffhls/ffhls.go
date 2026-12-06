@@ -627,6 +627,8 @@ func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string
 				case strings.HasSuffix(name, ".m3u8"):
 					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 					w.Header().Set("Cache-Control", "no-store")
+				case strings.HasSuffix(name, ".ts"):
+					w.Header().Set("Content-Type", "video/mp2t")
 				case strings.HasSuffix(name, ".m4s"):
 					w.Header().Set("Content-Type", "video/iso.segment")
 				case strings.HasSuffix(name, ".mp4"):
@@ -758,9 +760,11 @@ func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 		"-hls_time", strconv.Itoa(m.cfg.SegmentSeconds),
 		"-hls_playlist_type", "event",
 		"-hls_list_size", "0",
-		"-hls_segment_type", "fmp4",
-		"-hls_fmp4_init_filename", "init.mp4",
-		"-hls_segment_filename", "seg/%05d.m4s",
+		// MPEG-TS segments: every browser/TV player handles them, and ffmpeg's fMP4
+		// muxer failed to advance its segment counter on Android (every segment was
+		// written over seg/00001 and the playlist never grew past the first entry).
+		"-hls_segment_type", "mpegts",
+		"-hls_segment_filename", "seg/%05d.ts",
 		"-hls_flags", "independent_segments",
 		"index.m3u8",
 	)
