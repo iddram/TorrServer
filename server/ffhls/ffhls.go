@@ -6,15 +6,16 @@
 //	GET /gst/status                            - diagnostics (sessions, ffmpeg state)
 //	GET /gst/remove?hash=                      - stop a session
 //	GET /gst/{hash}/master.m3u8?index=&audio=  - start a session, get the playlist
-//	GET /gst/{hash}/video.m3u8                 - video rendition (several audio tracks)
+//	GET /gst/{hash}/video.m3u8                 - video rendition (several audio tracks / subtitles)
 //	GET /gst/{hash}/audio/{n}.m3u8             - playlist of audio track n
 //	GET /gst/{hash}/audio/{n}/{i}.ts           - segment i of audio track n
+//	GET /gst/{hash}/subs/{n}.m3u8              - subtitle track n (WebVTT pieces subs/{n}/{w}.vtt)
 //	GET /gst/{hash}/seg/{i}.ts                 - video segment i
 //
 // ffmpeg reads the torrent file from TorrServer's own /stream endpoint. Video that
 // a browser can play is copied, other video is re-encoded to H.264, audio becomes AAC.
 //
-// Two modes exist. When a keyframe index is available (Matroska Cues) or the video is
+// Two modes exist. When a keyframe index is available (Matroska Cues, MP4 sample tables) or the video is
 // re-encoded anyway, the whole movie is announced as a complete VOD playlist and
 // segments are cut on demand, so the player can seek anywhere and switch audio tracks
 // (vod.go). Otherwise one ffmpeg writes a growing live-style playlist (no forward seeking).
@@ -62,6 +63,9 @@ type Config struct {
 	// IdleTimeout stops sessions nobody has requested anything from. Default 60m
 	// (a paused movie must still be there after a long break).
 	IdleTimeout time.Duration
+	// AdaptAfter is how long the player may starve for video that is being re-encoded
+	// before the picture is scaled down. Default 15s.
+	AdaptAfter time.Duration
 	// StartTimeout is how long master.m3u8 waits for the first segment. Default 90s.
 	StartTimeout time.Duration
 	// ExtraDirs are searched for ffmpeg after PATH and the executable's folder;
@@ -103,12 +107,15 @@ type session struct {
 	stderr   *tailBuffer
 
 	// seekable (VOD) mode, see vod.go
-	plan    *vodPlan
-	input   string
-	info    mediaInfo
-	jobMu   sync.Mutex
-	streams map[string]*vstream
-	closed  bool // stop() was called; no new ffmpeg may be started
+	plan                 *vodPlan
+	input                string
+	info                 mediaInfo
+	jobMu                sync.Mutex
+	streams              map[string]*vstream
+	closed               bool          // stop() was called; no new ffmpeg may be started
+	subMu                sync.Mutex    // one subtitle extraction at a time
+	probeTook, indexTook time.Duration // startup timings, for /gst/status
+	vheight              int           // re-encoded picture height (0: as in the file); lowered when the device is too slow
 }
 
 // New creates a manager and starts its idle-session janitor.
@@ -121,6 +128,9 @@ func New(cfg Config) *Manager {
 	}
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = 60 * time.Minute
+	}
+	if cfg.AdaptAfter <= 0 {
+		cfg.AdaptAfter = 15 * time.Second
 	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = 90 * time.Second
@@ -628,7 +638,7 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 	s.touch()
 
 	if s.plan != nil {
-		if s.multi() {
+		if s.hasMaster() {
 			writePlaylist(w, s.multivariant())
 		} else {
 			writePlaylist(w, s.plan.playlist())
@@ -793,27 +803,30 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		wg   sync.WaitGroup
 	)
 	wantSeek := strings.ToLower(os.Getenv("FFHLS_SEEK")) != "off"
+	var probeTook, indexTook time.Duration
+	t0 := time.Now()
 	wg.Add(2)
-	go func() { defer wg.Done(); info = probe(bin, input) }()
+	go func() { defer wg.Done(); info = probe(bin, input); probeTook = time.Since(t0) }()
 	go func() {
 		defer wg.Done()
+		defer func() { indexTook = time.Since(t0) }()
 		if !wantSeek {
 			ierr = errors.New("disabled")
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		idx, ierr = fetchMkvIndex(ctx, input)
+		idx, ierr = fetchIndex(ctx, input)
 	}()
 	wg.Wait()
 
 	if ierr == nil && idx != nil {
-		return m.startVod(hash, index, audio, dir, input, info, buildPlan(idx.keyframes, idx.duration, vodTargetSeconds), "keyframe index")
+		return m.startVod(hash, index, audio, dir, input, info, buildPlan(idx.keyframes, idx.duration, vodTargetSeconds), "keyframe index", probeTook, indexTook)
 	}
 	// No keyframe index (AVI, MP4, Matroska without Cues). When the video is re-encoded
 	// anyway, keyframes can be forced on a fixed grid and the file cut accordingly.
 	if wantSeek && info.duration > 30 && m.videoMode(info) == "h264" {
-		return m.startVod(hash, index, audio, dir, input, info, gridPlan(info.duration, vodTargetSeconds), "fixed grid")
+		return m.startVod(hash, index, audio, dir, input, info, gridPlan(info.duration, vodTargetSeconds), "fixed grid", probeTook, indexTook)
 	}
 	if wantSeek {
 		log.Printf("ffhls: %s has no usable index (%v); streaming without seeking", hash, ierr)
@@ -854,11 +867,12 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 }
 
 // startVod creates a seekable session whose segments are cut on demand (see vod.go).
-func (m *Manager) startVod(hash string, index, audio int, dir, input string, info mediaInfo, plan *vodPlan, how string) (*session, error) {
+func (m *Manager) startVod(hash string, index, audio int, dir, input string, info mediaInfo, plan *vodPlan, how string, probeTook, indexTook time.Duration) (*session, error) {
 	gctx, gcancel := context.WithCancel(context.Background())
 	s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
 		lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
-		plan: plan, input: input, info: info}
+		plan: plan, input: input, info: info, vheight: startHeight(info),
+		probeTook: probeTook, indexTook: indexTook}
 	log.Printf("ffhls: seekable (%s) %s index=%d: %d segments, %.0fs, video=%q, %d audio track(s)",
 		how, hash, index, len(plan.segs), plan.duration, info.video, len(info.audios))
 	s.jobMu.Lock()
@@ -888,7 +902,10 @@ func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 	// video
 	switch m.videoMode(info) {
 	case "h264":
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+		if h := startHeight(info); h > 0 {
+			args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", h))
+		}
+		args = append(args, "-c:v", "libx264", "-preset", x264Preset(), "-crf", "23", "-pix_fmt", "yuv420p",
 			"-g", "50", "-sc_threshold", "0")
 	default:
 		args = append(args, "-c:v", "copy")
@@ -918,6 +935,33 @@ func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 	return args
 }
 
+// x264Preset is the encoder speed setting; FFHLS_X264_PRESET overrides it.
+func x264Preset() string { return envOr("FFHLS_X264_PRESET", "veryfast") }
+
+// scaleSteps are the picture heights re-encoded video can be scaled down to.
+var scaleSteps = []int{720, 576, 480, 360}
+
+// startHeight is the height re-encoded video starts with: full HD is too heavy for a phone.
+func startHeight(info mediaInfo) int {
+	if info.height > 720 {
+		return 720
+	}
+	return 0
+}
+
+// nextHeight is the next smaller picture height, 0 when there is none.
+func nextHeight(cur, source int) int {
+	if cur <= 0 {
+		cur = source
+	}
+	for _, h := range scaleSteps {
+		if h < cur {
+			return h
+		}
+	}
+	return 0
+}
+
 func (m *Manager) videoMode(info mediaInfo) string {
 	switch strings.ToLower(m.cfg.VideoMode) {
 	case "copy":
@@ -925,10 +969,35 @@ func (m *Manager) videoMode(info mediaInfo) string {
 	case "h264":
 		return "h264"
 	}
+	return autoVideoMode(info)
+}
+
+// autoVideoMode decides between copying the video and re-encoding it to 8-bit H.264,
+// the format every browser, phone and TV decodes.
+func autoVideoMode(info mediaInfo) string {
+	pix := strings.ToLower(info.pixFmt)
+	deep := strings.Contains(pix, "10le") || strings.Contains(pix, "12le") ||
+		strings.Contains(pix, "10be") || strings.Contains(pix, "12be")
+	chroma := strings.Contains(pix, "422") || strings.Contains(pix, "444") || strings.HasPrefix(pix, "gbr")
 	switch strings.ToLower(info.video) {
-	case "", "h264", "hevc", "vp9", "av1":
+	case "":
 		return "copy"
-	default: // mpeg4 (xvid/divx), msmpeg4, mpeg2video, wmv, vc1 ... browsers cannot play these
+	case "h264":
+		// browsers and most hardware decoders handle only 8-bit 4:2:0 H.264
+		// (High 10, e.g. anime releases, and 4:2:2/4:4:4 fail)
+		if deep || chroma {
+			return "h264"
+		}
+		return "copy"
+	case "hevc":
+		// HEVC is copied (modern devices decode it); only the exotic variants are converted
+		if chroma || strings.Contains(pix, "12le") || strings.Contains(pix, "12be") {
+			return "h264"
+		}
+		return "copy"
+	default:
+		// mpeg4 (xvid/divx), msmpeg4, mpeg2video, wmv, vc1 ... browsers cannot play these;
+		// vp9 and av1 cannot be carried in MPEG-TS segments at all
 		return "h264"
 	}
 }
@@ -951,8 +1020,14 @@ func fixPlaylist(data []byte) []byte {
 
 type mediaInfo struct {
 	video     string
+	videoProf string // e.g. "High 10", "Main 10"; empty if unknown
+	pixFmt    string // e.g. "yuv420p", "yuv420p10le"; empty if unknown
+	width     int    // 0 if unknown
+	height    int
+	fps       float64 // 0 if unknown
 	audios    []string
 	audioMeta []audioMeta // same order as audios
+	subs      []subMeta   // every subtitle stream, in file order
 	duration  float64     // seconds, 0 if unknown
 	bitrate   int         // kb/s of the whole file, 0 if unknown
 }
@@ -960,6 +1035,29 @@ type mediaInfo struct {
 // audioMeta describes an audio track the way a player lists it.
 type audioMeta struct {
 	lang, title, codec, layout string
+}
+
+// subMeta describes a subtitle stream. Only text formats can be turned into WebVTT.
+type subMeta struct {
+	lang, title, codec string
+	text               bool
+}
+
+// textSubCodecs are the subtitle formats ffmpeg can convert to WebVTT.
+var textSubCodecs = map[string]bool{
+	"subrip": true, "srt": true, "ass": true, "ssa": true, "mov_text": true,
+	"webvtt": true, "text": true, "subviewer": true, "microdvd": true,
+}
+
+// textSubs returns the numbers (among all subtitle streams) of the convertible ones.
+func (i mediaInfo) textSubs() []int {
+	var out []int
+	for n, sm := range i.subs {
+		if sm.text {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (i mediaInfo) audioCodec(n int) string {
@@ -972,7 +1070,7 @@ func (i mediaInfo) audioCodec(n int) string {
 	return ""
 }
 
-var streamRe = regexp.MustCompile(`Stream #\d+:\d+[^:]*: (Video|Audio): ([A-Za-z0-9_]+)`)
+var streamRe = regexp.MustCompile(`Stream #\d+:\d+[^:]*: (Video|Audio|Subtitle): ([A-Za-z0-9_]+)`)
 
 // probe asks ffmpeg itself (no ffprobe needed) which codecs the input has.
 func probe(bin, input string) mediaInfo {
@@ -985,6 +1083,10 @@ func probe(bin, input string) mediaInfo {
 var probeDurRe = regexp.MustCompile(`Duration: (\d+):(\d+):(\d+(?:\.\d+)?)`)
 
 var (
+	probeVProfRe   = regexp.MustCompile(`Video: \w+ \(([^)]*)\)`)
+	probePixRe     = regexp.MustCompile(`Video: [^,]+, ([a-z0-9_]+)`)
+	probeSizeRe    = regexp.MustCompile(`, (\d{2,5})x(\d{2,5})[ ,\[]`)
+	probeFpsRe     = regexp.MustCompile(`, (\d+(?:\.\d+)?) fps`)
 	probeBitrateRe = regexp.MustCompile(`bitrate: (\d+) kb/s`)
 	probeLangRe    = regexp.MustCompile(`Stream #\d+:\d+\((\w+)\)`)
 	probeLayoutRe  = regexp.MustCompile(`Audio: [^,]+, \d+ Hz, ([^,]+)`)
@@ -1002,14 +1104,35 @@ func parseProbe(out string) mediaInfo {
 	if b := probeBitrateRe.FindStringSubmatch(out); b != nil {
 		info.bitrate, _ = strconv.Atoi(b[1])
 	}
-	cur := -1 // index in audioMeta of the stream whose metadata is being read
+	cur := -1 // stream whose metadata is being read (index in audioMeta or subs)
+	curKind := ""
 	for _, line := range strings.Split(out, "\n") {
 		if m := streamRe.FindStringSubmatch(line); m != nil {
-			cur = -1
+			cur, curKind = -1, ""
 			switch m[1] {
+			case "Subtitle":
+				sm := subMeta{codec: strings.ToLower(m[2]), text: textSubCodecs[strings.ToLower(m[2])]}
+				if l := probeLangRe.FindStringSubmatch(line); l != nil && l[1] != "und" {
+					sm.lang = l[1]
+				}
+				info.subs = append(info.subs, sm)
+				cur, curKind = len(info.subs)-1, "sub"
 			case "Video":
 				if info.video == "" {
 					info.video = m[2]
+					if v := probeVProfRe.FindStringSubmatch(line); v != nil {
+						info.videoProf = v[1]
+					}
+					if v := probePixRe.FindStringSubmatch(line); v != nil {
+						info.pixFmt = v[1]
+					}
+					if v := probeSizeRe.FindStringSubmatch(line); v != nil {
+						info.width, _ = strconv.Atoi(v[1])
+						info.height, _ = strconv.Atoi(v[2])
+					}
+					if v := probeFpsRe.FindStringSubmatch(line); v != nil {
+						info.fps, _ = strconv.ParseFloat(v[1], 64)
+					}
 				}
 			case "Audio":
 				meta := audioMeta{codec: m[2]}
@@ -1021,13 +1144,18 @@ func parseProbe(out string) mediaInfo {
 				}
 				info.audios = append(info.audios, m[2])
 				info.audioMeta = append(info.audioMeta, meta)
-				cur = len(info.audioMeta) - 1
+				cur, curKind = len(info.audioMeta)-1, "audio"
 			}
 			continue
 		}
-		if cur >= 0 && info.audioMeta[cur].title == "" {
+		if cur >= 0 {
 			if t := probeTitleRe.FindStringSubmatch(line); t != nil {
-				info.audioMeta[cur].title = t[1]
+				switch {
+				case curKind == "audio" && info.audioMeta[cur].title == "":
+					info.audioMeta[cur].title = t[1]
+				case curKind == "sub" && info.subs[cur].title == "":
+					info.subs[cur].title = t[1]
+				}
 			}
 		}
 	}

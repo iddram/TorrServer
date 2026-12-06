@@ -10,7 +10,7 @@ package ffhls
 // Segment boundaries come from either
 //   - the keyframe positions of a Matroska file, read from the file's own index (Cues),
 //     so that copied video can be cut without re-encoding, or
-//   - a fixed 6-second grid, when the video is re-encoded anyway (keyframes are forced).
+//   - a fixed grid of about 6-second pieces, when the video is re-encoded anyway (keyframes are forced).
 //
 // A file with several audio tracks is announced as a master playlist with one video
 // rendition and every audio track as an alternative rendition (EXT-X-MEDIA), so the
@@ -18,17 +18,20 @@ package ffhls
 // track is cut at a time.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,7 +39,7 @@ import (
 )
 
 const (
-	vodTargetSeconds = 6.0 // wanted segment length (keyframe plans make it at least this long)
+	vodTargetSeconds = 6.0 // wanted segment length (the first ones are shorter; keyframe plans make segments at least this long)
 	vodAheadStop     = 10  // pause ffmpeg when it is this many segments ahead of the player
 	vodAheadResume   = 5   // ... and resume when it is closer than this
 	vodJumpAhead     = 14  // a request further ahead than this restarts ffmpeg there
@@ -51,11 +54,24 @@ type vodPlan struct {
 	grid     bool      // fixed-length segments, keyframes forced by the encoder
 }
 
-// gridPlan splits the duration into equal segments (video is re-encoded, so cuts are free).
+// segTarget is the wanted length of segment i. The first ones are short so that playback
+// starts after a small download and a little encoding; the rest have the full length.
+func segTarget(i int, target float64) float64 {
+	switch i {
+	case 0:
+		return math.Min(2, target)
+	case 1:
+		return math.Min(4, target)
+	}
+	return target
+}
+
+// gridPlan splits the duration into segments of fixed length (video is re-encoded, so cuts are free).
 func gridPlan(duration, step float64) *vodPlan {
 	p := &vodPlan{duration: duration, grid: true}
-	for t := 0.0; t < duration-0.5; t += step {
-		end := t + step
+	t := 0.0
+	for i := 0; t < duration-0.5; i++ {
+		end := t + segTarget(i, step)
 		if end > duration || duration-end < 0.5 {
 			end = duration
 		}
@@ -63,6 +79,7 @@ func gridPlan(duration, step float64) *vodPlan {
 		if end >= duration {
 			break
 		}
+		t = end
 	}
 	return p
 }
@@ -110,7 +127,7 @@ func buildPlan(kf []float64, duration, target float64) *vodPlan {
 		if t <= 0.001 || t >= duration-0.5 {
 			continue
 		}
-		if t-last >= target {
+		if t-last >= segTarget(len(starts)-1, target) {
 			starts = append(starts, t)
 			last = t
 		}
@@ -455,41 +472,79 @@ func audioLabel(a audioMeta, n int) string {
 
 var langTagRe = regexp.MustCompile(`^[A-Za-z]{2,3}$`)
 
-// multivariant is the master playlist of a file with several audio tracks: one video
-// rendition and every audio track as an alternative the player can switch between.
+// subLabel is the name a player shows for a subtitle track.
+func subLabel(sm subMeta, n int) string {
+	var parts []string
+	if sm.lang != "" {
+		parts = append(parts, strings.ToUpper(sm.lang))
+	}
+	if t := strings.TrimSpace(sm.title); t != "" {
+		parts = append(parts, t)
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("Subtitle %d", n+1)
+	}
+	return attrBad.Replace(strings.Join(parts, " · "))
+}
+
+// hasMaster reports whether the session offers a master playlist (several audio tracks
+// and/or text subtitles) instead of one plain media playlist.
+func (s *session) hasMaster() bool {
+	return s.plan != nil && (len(s.info.audios) > 1 || len(s.info.textSubs()) > 0)
+}
+
+// multivariant is the master playlist of a file with several audio tracks and/or
+// subtitles: one video rendition and every audio track and subtitle as alternatives
+// the player can switch between.
 func (s *session) multivariant() []byte {
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n#EXT-X-VERSION:4\n")
-	defTrack := s.audio
-	if defTrack >= len(s.info.audios) {
-		defTrack = 0
+	attrs := ""
+	if s.separateAudio() {
+		defTrack := s.audio
+		if defTrack >= len(s.info.audios) {
+			defTrack = 0
+		}
+		for i := range s.info.audios {
+			var meta audioMeta
+			if i < len(s.info.audioMeta) {
+				meta = s.info.audioMeta[i]
+			}
+			def := "NO"
+			if i == defTrack {
+				def = "YES"
+			}
+			lang := ""
+			if langTagRe.MatchString(meta.lang) {
+				lang = fmt.Sprintf(",LANGUAGE=\"%s\"", strings.ToLower(meta.lang))
+			}
+			fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"%s\"%s,DEFAULT=%s,AUTOSELECT=YES,URI=\"audio/%d.m3u8\"\n",
+				audioLabel(meta, i), lang, def, i)
+		}
+		attrs += ",AUDIO=\"aud\""
 	}
-	for i := range s.info.audios {
-		var meta audioMeta
-		if i < len(s.info.audioMeta) {
-			meta = s.info.audioMeta[i]
+	if subs := s.info.textSubs(); len(subs) > 0 {
+		for _, n := range subs {
+			sm := s.info.subs[n]
+			lang := ""
+			if langTagRe.MatchString(sm.lang) {
+				lang = fmt.Sprintf(",LANGUAGE=\"%s\"", strings.ToLower(sm.lang))
+			}
+			fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"%s\"%s,DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI=\"subs/%d.m3u8\"\n",
+				subLabel(sm, n), lang, n)
 		}
-		def := "NO"
-		if i == defTrack {
-			def = "YES"
-		}
-		lang := ""
-		if langTagRe.MatchString(meta.lang) {
-			lang = fmt.Sprintf(",LANGUAGE=\"%s\"", strings.ToLower(meta.lang))
-		}
-		fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"%s\"%s,DEFAULT=%s,AUTOSELECT=YES,URI=\"audio/%d.m3u8\"\n",
-			audioLabel(meta, i), lang, def, i)
+		attrs += ",SUBTITLES=\"subs\""
 	}
 	bw := 6000000
 	if s.info.bitrate > 0 {
 		bw = s.info.bitrate*1000 + 200000
 	}
-	fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,AUDIO=\"aud\"\nvideo.m3u8\n", bw)
+	fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d%s\nvideo.m3u8\n", bw, attrs)
 	return []byte(b.String())
 }
 
-// multi reports whether audio is delivered as separate switchable renditions.
-func (s *session) multi() bool { return s.plan != nil && len(s.info.audios) > 1 }
+// separateAudio reports whether audio is delivered as separate switchable renditions.
+func (s *session) separateAudio() bool { return s.plan != nil && len(s.info.audios) > 1 }
 
 // ------------------------------------------------------------- jobs
 
@@ -502,6 +557,17 @@ type vodJob struct {
 	cleaned int  // segments below this number are already deleted
 	done    bool
 	err     error
+
+	startedAt time.Time
+	firstSeg  time.Duration // from the start of ffmpeg to its first finished segment
+
+	// governor state
+	starved  time.Duration // time the player has waited for this job's output
+	cpuAt    time.Time     // last CPU sample
+	cpuVal   float64
+	cpuUsage float64 // cores busy, from the last two samples
+	cpuOK    bool
+	cpuSeen  bool // CPU time can be read on this system
 }
 
 // vstream is one family of segments with its own ffmpeg process: the video (with the
@@ -616,7 +682,7 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 		}
 		args = append(args, "-ss", fmt.Sprintf("%.3f", ss))
 	}
-	if s.multi() {
+	if s.separateAudio() {
 		args = append(args, "-i", s.input, "-map", "0:v:0", "-an")
 	} else {
 		args = append(args, "-i", s.input,
@@ -626,22 +692,21 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 	// cut points relative to the seek position; slightly early so that the keyframe
 	// that starts a planned segment is the one that triggers the cut
 	var cuts []string
-	if !plan.grid {
-		for i := start + 1; i < len(plan.segs); i++ {
-			cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
-		}
+	for i := start + 1; i < len(plan.segs); i++ {
+		cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
 	}
 	if m.videoMode(s.info) == "h264" {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-sc_threshold", "0")
-		if plan.grid {
-			args = append(args, "-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%g)", vodTargetSeconds))
-		} else if len(cuts) > 0 {
+		if s.vheight > 0 && (s.info.height == 0 || s.vheight < s.info.height) {
+			args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", s.vheight))
+		}
+		args = append(args, "-c:v", "libx264", "-preset", x264Preset(), "-crf", "23", "-pix_fmt", "yuv420p", "-sc_threshold", "0")
+		if len(cuts) > 0 {
 			args = append(args, "-force_key_frames", strings.Join(cuts, ","))
 		}
 	} else {
 		args = append(args, "-c:v", "copy")
 	}
-	if !s.multi() {
+	if !s.separateAudio() {
 		if strings.EqualFold(s.info.audioCodec(s.audio), "aac") {
 			args = append(args, "-c:a", "copy")
 		} else {
@@ -655,9 +720,7 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 	args = append(args, "-f", "segment", "-segment_format", "mpegts",
 		"-segment_start_number", strconv.Itoa(start), "-reset_timestamps", "0",
 		"-muxdelay", "0", "-muxpreload", "0")
-	if plan.grid {
-		args = append(args, "-segment_time", fmt.Sprintf("%g", vodTargetSeconds), "-segment_time_delta", "0.05")
-	} else if len(cuts) > 0 {
+	if len(cuts) > 0 {
 		args = append(args, "-segment_times", strings.Join(cuts, ","))
 	}
 	args = append(args, st.dir+"/%05d.ts")
@@ -689,7 +752,7 @@ func (m *Manager) startJob(s *session, st *vstream, start int) error {
 		cancel()
 		return err
 	}
-	job := &vodJob{start: start, cleaned: start, cmd: cmd, cancel: cancel, stderr: tail}
+	job := &vodJob{start: start, cleaned: start, cmd: cmd, cancel: cancel, stderr: tail, startedAt: time.Now()}
 	st.job = job
 	m.reqMu.Lock()
 	m.starts++
@@ -824,7 +887,15 @@ func (m *Manager) vodGovernor(s *session, ctx context.Context) {
 				continue
 			}
 			if !job.done {
-				ahead := scanSegments(s, st) - st.lastReq
+				max := scanSegments(s, st)
+				if job.firstSeg == 0 && max > job.start {
+					job.firstSeg = time.Since(job.startedAt) // segment "start" is finished once the next one exists
+				}
+				ahead := max - st.lastReq
+				m.adapt(s, st, job, max, ahead)
+				if st.job != job { // restarted with a smaller picture
+					continue
+				}
 				if ahead >= vodAheadStop && !job.stopped {
 					if pauseProc(job.cmd.Process) == nil {
 						job.stopped = true
@@ -862,7 +933,8 @@ func (m *Manager) lookup(hash string) *session {
 	return s
 }
 
-// Video serves /gst/{hash}/video.m3u8, the video rendition of a file with several audio tracks.
+// Video serves /gst/{hash}/video.m3u8, the video rendition of a file with several audio
+// tracks or with subtitles.
 func (m *Manager) Video(w http.ResponseWriter, r *http.Request, hash string) {
 	m.logReq(r)
 	s := m.lookup(hash)
@@ -906,4 +978,198 @@ func (m *Manager) Audio(w http.ResponseWriter, r *http.Request, hash, name strin
 	st := m.audioStream(s, n)
 	s.jobMu.Unlock()
 	m.vodServe(w, r, s, st, idx)
+}
+
+// ------------------------------------------------------------- subtitles
+
+// subWindow is the length of one WebVTT piece. Text subtitles are interleaved with the
+// video in the file, so extracting them reads the surrounding data: pieces keep that to
+// what is about to be played anyway.
+const subWindow = 120.0
+
+// cue times are "HH:MM:SS.mmm" or, when the hours are zero, "MM:SS.mmm"
+var vttTimeRe = regexp.MustCompile(`(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})`)
+
+// shiftVTT adds offset seconds to every cue time of a WebVTT file.
+func shiftVTT(data []byte, offset float64) []byte {
+	if offset == 0 {
+		return data
+	}
+	lines := strings.Split(string(data), "\n")
+	for i, l := range lines {
+		if !strings.Contains(l, "-->") {
+			continue
+		}
+		lines[i] = vttTimeRe.ReplaceAllStringFunc(l, func(t string) string {
+			p := vttTimeRe.FindStringSubmatch(t)
+			h, _ := strconv.Atoi(p[1]) // empty when there are no hours: 0
+			mi, _ := strconv.Atoi(p[2])
+			sec, _ := strconv.Atoi(p[3])
+			ms, _ := strconv.Atoi(p[4])
+			total := int(math.Round((float64(h*3600+mi*60+sec) + float64(ms)/1000 + offset) * 1000))
+			return fmt.Sprintf("%02d:%02d:%02d.%03d", total/3600000, total/60000%60, total/1000%60, total%1000)
+		})
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+func (s *session) subPlaylist(n int) []byte {
+	windows := int(math.Ceil(s.plan.duration / subWindow))
+	var b strings.Builder
+	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n", int(subWindow))
+	for w := 0; w < windows; w++ {
+		d := subWindow
+		if left := s.plan.duration - float64(w)*subWindow; left < d {
+			d = left
+		}
+		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%d/%d.vtt\n", d, n, w)
+	}
+	b.WriteString("#EXT-X-ENDLIST\n")
+	return []byte(b.String())
+}
+
+// subWindowFile returns the WebVTT of subtitle stream n for window w, cutting it with
+// ffmpeg on first use.
+func (m *Manager) subWindowFile(s *session, n, w int) ([]byte, error) {
+	file := filepath.Join(s.dir, "subs", strconv.Itoa(n), fmt.Sprintf("%d.vtt", w))
+	if data, err := os.ReadFile(file); err == nil {
+		return data, nil
+	}
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	if data, err := os.ReadFile(file); err == nil {
+		return data, nil
+	}
+	bin := m.FindFFmpeg()
+	if bin == "" {
+		return nil, errors.New("ffmpeg binary not found")
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return nil, err
+	}
+	start := float64(w) * subWindow
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
+	if start > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", start))
+	}
+	args = append(args, "-i", s.input, "-t", fmt.Sprintf("%.3f", subWindow),
+		"-map", fmt.Sprintf("0:s:%d", n), "-vn", "-an", "-dn", "-c:s", "webvtt", "-f", "webvtt", "pipe:1")
+	cmd := exec.CommandContext(ctx, bin, args...)
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg subtitles: %v: %s", err, tailOf(strings.TrimSpace(stderr.String()), 300))
+	}
+	data := shiftVTT(out.Bytes(), start)
+	if !bytes.HasPrefix(data, []byte("WEBVTT")) {
+		data = append([]byte("WEBVTT\n\n"), data...)
+	}
+	tmp := file + ".part"
+	if err := os.WriteFile(tmp, data, 0o644); err == nil {
+		_ = os.Rename(tmp, file)
+	}
+	return data, nil
+}
+
+// Sub serves /gst/{hash}/subs/{name}: "N.m3u8" (playlist of subtitle stream N) or
+// "N/W.vtt" (WebVTT piece W of it).
+func (m *Manager) Sub(w http.ResponseWriter, r *http.Request, hash, name string) {
+	m.logReq(r)
+	s := m.lookup(hash)
+	if s == nil || s.plan == nil {
+		http.NotFound(w, r)
+		return
+	}
+	valid := func(n int) bool { return n >= 0 && n < len(s.info.subs) && s.info.subs[n].text }
+	name = strings.TrimPrefix(name, "/")
+	if strings.HasSuffix(name, ".m3u8") {
+		n, err := strconv.Atoi(strings.TrimSuffix(name, ".m3u8"))
+		if err != nil || !valid(n) {
+			http.NotFound(w, r)
+			return
+		}
+		writePlaylist(w, s.subPlaylist(n))
+		return
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) != 2 || !strings.HasSuffix(parts[1], ".vtt") {
+		http.NotFound(w, r)
+		return
+	}
+	n, err1 := strconv.Atoi(parts[0])
+	win, err2 := strconv.Atoi(strings.TrimSuffix(parts[1], ".vtt"))
+	if err1 != nil || err2 != nil || !valid(n) || win < 0 || float64(win)*subWindow >= s.plan.duration {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := m.subWindowFile(s, n, win)
+	if err != nil {
+		// an empty piece keeps the player going; it is not stored, so the next request tries again
+		log.Printf("ffhls: %s: %v", hash, err)
+		data = []byte("WEBVTT\n\n")
+	}
+	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+}
+
+// adapt lowers the picture size of re-encoded video when the player keeps waiting for the
+// encoder and the device's CPU is what holds it back (not a slow torrent). The caller holds
+// s.jobMu. The new size applies from the segment the player is waiting for.
+func (m *Manager) adapt(s *session, st *vstream, job *vodJob, max, ahead int) {
+	if st.audio >= 0 || m.videoMode(s.info) != "h264" || job.stopped {
+		return
+	}
+	// sample the CPU time of ffmpeg every few seconds
+	if job.cmd.Process != nil && time.Since(job.cpuAt) >= 5*time.Second {
+		if c, ok := cpuSeconds(job.cmd.Process.Pid); ok {
+			job.cpuSeen = true
+			if !job.cpuAt.IsZero() {
+				job.cpuUsage = (c - job.cpuVal) / time.Since(job.cpuAt).Seconds()
+				job.cpuOK = true
+			}
+			job.cpuVal = c
+		}
+		job.cpuAt = time.Now()
+	}
+	// only a steady state counts: the start of a job is slow anyway
+	if max-job.start < 2 {
+		return
+	}
+	switch {
+	case ahead < 1:
+		job.starved += 500 * time.Millisecond
+	case ahead >= 2:
+		job.starved = 0
+	}
+	if job.starved < m.cfg.AdaptAfter {
+		return
+	}
+	need := math.Max(1.0, 0.5*float64(runtime.NumCPU()))
+	if job.cpuSeen && !job.cpuOK {
+		return // no measurement yet
+	}
+	if job.cpuOK && job.cpuUsage < need {
+		return // ffmpeg is waiting for data, not for the CPU: a smaller picture would not help
+	}
+	next := nextHeight(s.vheight, s.info.height)
+	if next == 0 {
+		return
+	}
+	log.Printf("ffhls: %s: re-encoding is slower than playback (%.1f cores busy), picture %dp -> %dp",
+		s.hash, job.cpuUsage, firstNonZero(s.vheight, s.info.height), next)
+	s.vheight = next
+	if err := m.startJob(s, st, st.lastReq); err != nil {
+		log.Printf("ffhls: restart with a smaller picture failed: %v", err)
+	}
+}
+
+func firstNonZero(a, b int) int {
+	if a != 0 {
+		return a
+	}
+	return b
 }

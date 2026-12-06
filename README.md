@@ -41,16 +41,24 @@
 - Пакет `server/ffhls`: транскодирование через ffmpeg в HLS (сегменты MPEG-TS). Работает по тому же протоколу
   `/gst/...`, который уже использует Lampa (`/gst/echo`, `/gst/{hash}/master.m3u8`, `/gst/remove`), поэтому
   в Lampa достаточно включить «Транскодирование». GStreamer для этого не нужен.
-- Видео H.264/H.265/VP9/AV1 копируется без перекодирования, звук, не являющийся AAC, переделывается в AAC,
-  старое видео (mpeg4, xvid и др.) перекодируется в H.264.
-- Перемотка: для MKV список сегментов на весь фильм строится по индексу ключевых кадров (Cues) файла, для
-  файлов с перекодируемым видео (например, AVI) сегменты нарезаются ровной сеткой по 6 секунд. Нужный
-  кусок нарезается по запросу, ffmpeg ставится на паузу, когда уходит далеко вперёд от плеера.
-  MP4 с копируемым видео пока играет без перемотки вперёд.
+- Видео H.264 (8 бит) и H.265 копируется без перекодирования. Всё, что плееры не тянут, перекодируется в
+  8-битный H.264: старое видео (mpeg4, xvid и др.), H.264 10 бит (High 10, часто аниме), 4:2:2/4:4:4, VP9 и AV1
+  (их нельзя положить в сегменты MPEG-TS). Звук, не являющийся AAC, переделывается в AAC.
+- Перекодируемое видео выше 720p сразу уменьшается до 720p. Если процессор не успевает и плеер ждёт кадры,
+  картинка ступенчато уменьшается дальше (576p, 480p, 360p). Уменьшение включается, только когда причина в
+  процессоре, а не в медленном торренте. Скорость энкодера можно поменять `FFHLS_X264_PRESET`.
+- Перемотка: список сегментов на весь фильм строится по индексу ключевых кадров файла (MKV: Cues, MP4: таблицы
+  в `moov`), а для файлов с перекодируемым видео без индекса (например, AVI) сегменты нарезаются ровной сеткой.
+  Нужный кусок нарезается по запросу, ffmpeg ставится на паузу, когда уходит далеко вперёд от плеера. Первые
+  сегменты короче (2 и 4 секунды), чтобы воспроизведение начиналось быстрее.
+- Субтитры: встроенные текстовые дорожки (SRT, ASS, mov_text, WebVTT) отдаются как субтитры HLS в формате
+  WebVTT кусками по 2 минуты, плеер Lampa показывает их в своём списке. Картиночные субтитры (PGS, DVD) не
+  поддерживаются. Внешние файлы субтитров из торрента Lampa берёт у TorrServer сама (`/subs/...`).
 - Звуковые дорожки: если в файле больше одной дорожки (в режиме с перемоткой), плейлист объявляет их все
   (язык, название, кодек), и плеер Lampa показывает список и переключает озвучку прямо во время просмотра.
   Нарезается одна выбранная дорожка (AAC, стерео). Файлы с одной дорожкой работают как раньше.
-- Диагностика: `/gst/status` показывает сессии, план сегментов, скорость ffmpeg и последние запросы.
+- Диагностика: `/gst/status` показывает сессии, план сегментов, текущую высоту картинки, время запуска
+  (`startup`), вывод ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
   репозитория; другие платформы: статические сборки ffbinaries). Адрес можно переопределить переменной
   окружения `FFHLS_FFMPEG_URL`. Перемотку можно отключить `FFHLS_SEEK=off`, режим видео задаётся
@@ -80,15 +88,24 @@ AC3 audio in MKV, old xvid/divx video in AVI.
 - Package `server/ffhls`: ffmpeg-based transcoding to HLS (MPEG-TS segments), exposed through the same
   `/gst/...` routes Lampa already uses (`/gst/echo`, `/gst/{hash}/master.m3u8`, `/gst/remove`), so enabling
   "Transcoding" in Lampa is enough. GStreamer is not needed. (Upstream GStreamer builds do not cover Android.)
-- H.264/H.265/VP9/AV1 video is copied, non-AAC audio is converted to AAC, old video codecs (mpeg4, xvid, etc.)
-  are re-encoded to H.264.
-- Seeking: for MKV the full segment list comes from the file's keyframe index (Cues); for files whose video is
-  re-encoded (e.g. AVI) segments are cut on a fixed 6-second grid with forced keyframes. Segments are produced on
-  demand and ffmpeg is paused when it runs far ahead of the player. MP4 with copied video plays without forward seeking.
+- 8-bit H.264 and HEVC video is copied. Anything players cannot handle is re-encoded to 8-bit H.264: old codecs
+  (mpeg4, xvid, ...), 10-bit H.264 (High 10, common in anime), 4:2:2/4:4:4, VP9 and AV1 (MPEG-TS cannot carry them).
+  Non-AAC audio is converted to AAC.
+- Re-encoded video above 720p starts at 720p. If the CPU cannot keep up and the player starves, the picture is scaled
+  down step by step (576p, 480p, 360p); this only happens when the CPU is the bottleneck, not a slow torrent.
+  Encoder speed can be changed with `FFHLS_X264_PRESET`.
+- Seeking: the full segment list comes from the file's keyframe index (MKV: Cues, MP4: sample tables in `moov`);
+  files with re-encoded video and no index (e.g. AVI) are cut into fixed-length segments with forced keyframes.
+  Segments are produced on demand and ffmpeg is paused when it runs far ahead of the player. The first segments are
+  short (2 s and 4 s) so playback starts sooner.
+- Subtitles: embedded text tracks (SRT, ASS, mov_text, WebVTT) are served as HLS subtitle renditions in WebVTT,
+  2-minute pieces, and show up in Lampa's subtitle list. Bitmap subtitles (PGS, DVD) are not supported. External
+  subtitle files from the torrent are fetched by Lampa itself from TorrServer (`/subs/...`).
 - Audio tracks: a file with several audio tracks (in seekable mode) is announced as a multi-audio HLS playlist
   (language, title, codec), so Lampa's player lists the tracks and switches between them during playback. Only the
   selected track is cut (AAC stereo). Single-track files work as before.
-- Diagnostics: `/gst/status` shows sessions, the segment plan, ffmpeg speed and recent requests.
+- Diagnostics: `/gst/status` shows sessions, the segment plan, the current picture height, startup timings
+  (`startup`), ffmpeg output and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;
   other platforms: static builds from ffbinaries). Override with `FFHLS_FFMPEG_URL`. Seeking can be disabled with
   `FFHLS_SEEK=off`; the video mode is set with `FFHLS_VIDEO` (`auto`, `copy`, `h264`).

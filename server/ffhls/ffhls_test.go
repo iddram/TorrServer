@@ -3,6 +3,7 @@ package ffhls
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +328,11 @@ func TestParseDuration(t *testing.T) {
 }
 
 // old video codecs are re-encoded, the cut points then come from forced keyframes
+// 10-bit H.264 is converted to 8-bit, which every player decodes
+func TestSeekableMatroska10Bit(t *testing.T) {
+	seekCase(t, "mkv", []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p10le", "-profile:v", "high10"})
+}
+
 func TestSeekableMatroskaReencode(t *testing.T) {
 	seekCase(t, "mkv", []string{"-c:v", "mpeg4", "-q:v", "5", "-g", "50"})
 }
@@ -397,6 +404,9 @@ func seekCase(t *testing.T, ext string, video []string) {
 		info := probeFile(t, ffmpeg, f)
 		if info.video != "h264" || len(info.audios) == 0 || info.audios[0] != "aac" {
 			t.Fatalf("segment %d codecs: %v %v", i, info.video, info.audios)
+		}
+		if info.pixFmt != "yuv420p" {
+			t.Fatalf("segment %d pixel format %q, want yuv420p", i, info.pixFmt)
 		}
 		st := startOf(t, ffmpeg, f)
 		if st < starts[i]-0.6 || st > starts[i]+0.6 {
@@ -521,7 +531,13 @@ func TestAudioTracksSwitching(t *testing.T) {
 	if !bytes.Contains(apl, []byte("\n2/00000.ts")) || !bytes.Contains(apl, []byte("#EXT-X-ENDLIST")) {
 		t.Fatalf("audio playlist:\n%s", apl)
 	}
-	segStart := func(i int) float64 { return float64(i) * 6 }
+	// the first segments are shorter: 0-2 s, 2-6 s, then 6 s each
+	segStart := func(i int) float64 {
+		if i < 2 {
+			return float64(i) * 2
+		}
+		return float64(i-1) * 6
+	}
 	check := func(track, i int, wantHz float64) {
 		t.Helper()
 		code, seg := get(t, fmt.Sprintf("%saudio/%d/%05d.ts", base, track, i))
@@ -558,4 +574,231 @@ func TestAudioTracksSwitching(t *testing.T) {
 	if code, _ := get(t, base+"audio/7/00000.ts"); code != 404 {
 		t.Fatalf("unknown audio track = %d, want 404", code)
 	}
+}
+
+func TestVideoModeAuto(t *testing.T) {
+	cases := []struct {
+		line, want string
+	}{
+		{"Stream #0:0: Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps, 23.98 tbr, 1k tbn", "copy"},
+		{"Stream #0:0: Video: h264 (High 10), yuv420p10le(tv, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps", "h264"},
+		{"Stream #0:0: Video: h264 (High 4:4:4 Predictive), yuv444p(progressive), 1280x720, 25 fps", "h264"},
+		{"Stream #0:0: Video: hevc (Main 10), yuv420p10le(tv), 3840x2160, 24 fps", "copy"},
+		{"Stream #0:0: Video: hevc (Rext), yuv444p12le(tv), 1920x1080, 24 fps", "h264"},
+		{"Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 1920x1080, 24 fps", "h264"},
+		{"Stream #0:0: Video: av1 (Main), yuv420p(tv), 1920x1080, 24 fps", "h264"},
+		{"Stream #0:0: Video: mpeg4 (Advanced Simple Profile) (XVID / 0x44495658), yuv420p, 688x384 [SAR 1:1 DAR 43:24], 23.98 fps", "h264"},
+	}
+	for _, c := range cases {
+		info := parseProbe(c.line)
+		if got := autoVideoMode(info); got != c.want {
+			t.Errorf("%q: got %s, want %s (%+v)", c.line, got, c.want, info)
+		}
+	}
+	info := parseProbe("Stream #0:0: Video: h264 (High 10), yuv420p10le(tv, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 23.98 fps")
+	if info.width != 1920 || info.height != 1080 || info.fps != 23.98 || info.pixFmt != "yuv420p10le" || info.videoProf != "High 10" {
+		t.Errorf("probe fields: %+v", info)
+	}
+}
+
+func TestSubtitlesRenditions(t *testing.T) {
+	ffmpeg := ffmpegOrSkip(t)
+	tmp := t.TempDir()
+	// two text subtitle tracks: a cue every 10 s, 2 s long
+	mk := func(name, word string) string {
+		var b strings.Builder
+		for i := 0; i < 24; i++ {
+			s, e := i*10+1, i*10+3
+			fmt.Fprintf(&b, "%d\n00:%02d:%02d,000 --> 00:%02d:%02d,000\n%s %d\n\n", i+1, s/60, s%60, e/60, e%60, word, i)
+		}
+		f := filepath.Join(tmp, name)
+		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	s1, s2 := mk("a.srt", "Hello"), mk("b.srt", "Privet")
+	sample := filepath.Join(tmp, "subs.mkv")
+	if b, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=duration=250:size=320x240:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=250:sample_rate=48000",
+		"-i", s1, "-i", s2,
+		"-map", "0:v", "-map", "1:a", "-map", "2:s", "-map", "3:s",
+		"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "ac3", "-c:s", "srt",
+		"-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=rus", "-metadata:s:s:1", "title=Полные",
+		sample).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v\n%s", err, b)
+	}
+	srv, m := fakeServer(t, sample)
+	mux := srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		m.Video(w, r, r.PathValue("hash"))
+	})
+	mux.HandleFunc("GET /gst/{hash}/subs/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.Sub(w, r, r.PathValue("hash"), r.PathValue("name"))
+	})
+	base := srv.URL + "/gst/" + testHash + "/"
+
+	code, master := get(t, base+"master.m3u8?index=1&audio=0")
+	if code != 200 {
+		t.Fatalf("master %d: %s", code, master)
+	}
+	ms := string(master)
+	if strings.Count(ms, "TYPE=SUBTITLES") != 2 || !strings.Contains(ms, `SUBTITLES="subs"`) ||
+		!strings.Contains(ms, `NAME="RUS · Полные"`) || !strings.Contains(ms, `NAME="ENG"`) || strings.Contains(ms, "TYPE=AUDIO") {
+		t.Fatalf("unexpected master:\n%s", ms)
+	}
+	code, vid := get(t, base+"video.m3u8")
+	if code != 200 || !bytes.Contains(vid, []byte("seg/")) {
+		t.Fatalf("video playlist %d", code)
+	}
+	code, pl := get(t, base+"subs/1.m3u8")
+	if code != 200 || strings.Count(string(pl), "#EXTINF") != 3 || !strings.Contains(string(pl), "ENDLIST") {
+		t.Fatalf("subs playlist %d:\n%s", code, pl)
+	}
+	if !strings.Contains(string(pl), "\n1/0.vtt\n") || !strings.Contains(string(pl), "\n1/2.vtt\n") {
+		t.Fatalf("segment names must carry the track number:\n%s", pl)
+	}
+	for _, c := range []struct {
+		win  int
+		want string
+	}{{0, "Privet 0"}, {1, "Privet 12"}, {2, "Privet 24"}} {
+		code, vtt := get(t, fmt.Sprintf("%ssubs/1/%d.vtt", base, c.win))
+		if code != 200 || !strings.HasPrefix(string(vtt), "WEBVTT") {
+			t.Fatalf("window %d: %d %q", c.win, code, vtt)
+		}
+		if c.win < 2 && !strings.Contains(string(vtt), c.want) {
+			t.Fatalf("window %d lacks %q:\n%s", c.win, c.want, vtt)
+		}
+		t.Logf("window %d:\n%s", c.win, tailOf(string(vtt), 200))
+	}
+	// cue 12 is at 121 s: its time must be absolute, not relative to the window
+	_, w1 := get(t, base+"subs/1/1.vtt")
+	if !strings.Contains(string(w1), "00:02:01.00") {
+		t.Fatalf("window 1 times are not absolute:\n%s", w1)
+	}
+	if code, _ := get(t, base+"subs/5.m3u8"); code != 404 {
+		t.Errorf("bad track = %d", code)
+	}
+}
+
+// the MP4 keyframe index must agree with what ffprobe sees in the packets
+func TestMp4Index(t *testing.T) {
+	ffmpeg := ffmpegOrSkip(t)
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("no ffprobe")
+	}
+	for _, fast := range []bool{false, true} {
+		for _, bf := range []string{"0", "2"} {
+			tmp := t.TempDir()
+			f := filepath.Join(tmp, "a.mp4")
+			args := []string{"-hide_banner", "-loglevel", "error", "-y",
+				"-f", "lavfi", "-i", "testsrc=duration=100:size=320x240:rate=24",
+				"-f", "lavfi", "-i", "sine=frequency=440:duration=100",
+				"-c:v", "libx264", "-g", "60", "-keyint_min", "48", "-bf", bf, "-pix_fmt", "yuv420p", "-c:a", "aac"}
+			if fast {
+				args = append(args, "-movflags", "+faststart")
+			}
+			if b, err := exec.Command(ffmpeg, append(args, f)...).CombinedOutput(); err != nil {
+				t.Fatalf("sample: %v\n%s", err, b)
+			}
+			out, err := exec.Command(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
+				"-of", "csv=p=0", f).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want []float64
+			for _, line := range strings.Split(string(out), "\n") {
+				p := strings.Split(strings.TrimSpace(line), ",")
+				if len(p) == 2 && strings.HasPrefix(p[1], "K") {
+					var v float64
+					fmt.Sscan(p[0], &v)
+					want = append(want, v)
+				}
+			}
+			sort.Float64s(want)
+			srv := httptest.NewServer(http.FileServer(http.Dir(tmp)))
+			idx, err := fetchIndex(context.Background(), srv.URL+"/a.mp4")
+			srv.Close()
+			if err != nil {
+				t.Fatalf("faststart=%v bf=%s: %v", fast, bf, err)
+			}
+			if len(idx.keyframes) != len(want) {
+				t.Fatalf("faststart=%v bf=%s: %d keyframes, ffprobe sees %d (%v vs %v)", fast, bf, len(idx.keyframes), len(want), idx.keyframes, want)
+			}
+			for i := range want {
+				if d := idx.keyframes[i] - want[i]; d > 0.02 || d < -0.02 {
+					t.Errorf("faststart=%v bf=%s: keyframe %d at %.3f, ffprobe %.3f", fast, bf, i, idx.keyframes[i], want[i])
+				}
+			}
+			if idx.duration < 99 || idx.duration > 101 {
+				t.Errorf("duration %.2f", idx.duration)
+			}
+			t.Logf("faststart=%v bf=%s: %d keyframes OK", fast, bf, len(want))
+		}
+	}
+}
+
+func TestSeekableMP4(t *testing.T) {
+	seekCase(t, "mp4", []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-bf", "2", "-pix_fmt", "yuv420p"})
+}
+
+func TestSeekableMP4Faststart(t *testing.T) {
+	seekCase(t, "mp4", []string{"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart"})
+}
+
+// A video that is re-encoded slower than it plays is scaled down step by step.
+func TestScalesDownWhenTooSlow(t *testing.T) {
+	ffmpeg := ffmpegOrSkip(t)
+	t.Setenv("FFHLS_X264_PRESET", "medium")
+	tmp := t.TempDir()
+	sample := filepath.Join(tmp, "hd.avi")
+	if b, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=duration=120:size=1920x1080:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=120:sample_rate=48000",
+		"-c:v", "mpeg4", "-q:v", "3", "-g", "50", "-c:a", "ac3", sample).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v\n%s", err, b)
+	}
+	srv, m := fakeServer(t, sample)
+	m.cfg.AdaptAfter = 3 * time.Second
+	base := srv.URL + "/gst/" + testHash + "/"
+	code, pl := get(t, base+"master.m3u8?index=1&audio=0")
+	if code != 200 {
+		t.Fatalf("master %d: %s", code, pl)
+	}
+	if s := m.lookup(testHash); s == nil || s.vheight != 720 {
+		t.Fatalf("a 1080p source must start at 720p, got %+v", s)
+	}
+	heightOf := func(i int) int {
+		code, seg := get(t, fmt.Sprintf("%sseg/%05d.ts", base, i))
+		if code != 200 {
+			t.Fatalf("segment %d: %d", i, code)
+		}
+		f := filepath.Join(tmp, fmt.Sprintf("h%d.ts", i))
+		_ = os.WriteFile(f, seg, 0o644)
+		return probeFile(t, ffmpeg, f).height
+	}
+	if h := heightOf(0); h != 720 {
+		t.Fatalf("first segment is %dp, want 720p", h)
+	}
+	// ask for segments as fast as they appear, like a player that has run dry
+	deadline := time.Now().Add(150 * time.Second)
+	for i := 1; time.Now().Before(deadline); i++ {
+		heightOf(i)
+		if s := m.lookup(testHash); s != nil {
+			s.jobMu.Lock()
+			h := s.vheight
+			s.jobMu.Unlock()
+			if h < 720 {
+				t.Logf("scaled down to %dp after segment %d", h, i)
+				if got := heightOf(i + 1); got > h {
+					t.Fatalf("segment after the switch is %dp, want at most %dp", got, h)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("never scaled down")
 }
