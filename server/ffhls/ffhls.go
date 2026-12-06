@@ -1,0 +1,756 @@
+// Package ffhls is a small ffmpeg-based replacement for the optional GStreamer
+// ("gst") transcoder. It speaks the subset of the /gst/... HTTP protocol that
+// Lampa uses:
+//
+//	GET /gst/echo                         - availability check
+//	GET /gst/{hash}/master.m3u8?index=&audio=
+//	GET /gst/{hash}/init.mp4
+//	GET /gst/{hash}/seg/{name}
+//	GET /gst/remove?hash=
+//
+// For every torrent file it starts one ffmpeg process that reads the file from
+// TorrServer's own /stream endpoint and writes an fMP4 HLS stream: the video is
+// copied when a browser can play it, the audio is converted to AAC.
+//
+// The package only uses the standard library so it can be tested on its own.
+package ffhls
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Config describes how the manager finds its inputs and where it writes output.
+type Config struct {
+	// BaseURL returns the base URL TorrServer can reach itself on,
+	// e.g. "http://127.0.0.1:8090". Required.
+	BaseURL func() string
+	// Dir is where HLS output is written. Empty means os.TempDir()/ffhls.
+	Dir string
+	// FFmpeg is an explicit path to the ffmpeg binary. Empty means: look in
+	// PATH, then next to the running executable.
+	FFmpeg string
+	// VideoMode is "auto" (default), "copy" or "h264".
+	VideoMode string
+	// SegmentSeconds is the HLS segment length. Default 6.
+	SegmentSeconds int
+	// IdleTimeout stops sessions nobody has requested anything from. Default 15m.
+	IdleTimeout time.Duration
+	// StartTimeout is how long master.m3u8 waits for the first segment. Default 90s.
+	StartTimeout time.Duration
+	// ExtraDirs are searched for ffmpeg after PATH and the executable's folder;
+	// the first writable one is also where a missing ffmpeg is downloaded to.
+	ExtraDirs []string
+	// DownloadURL is a zip with an ffmpeg binary, fetched when none is found.
+	// Empty means a built-in static build for this CPU; "off" disables it.
+	DownloadURL string
+}
+
+// Manager owns all transcoding sessions.
+type Manager struct {
+	cfg Config
+
+	dlMu     sync.Mutex
+	dlState  string // "", "downloading", "failed: ..."
+	startMu  sync.Mutex
+	mu       sync.Mutex
+	sessions map[string]*session
+	stopJan  chan struct{}
+}
+
+type session struct {
+	hash   string
+	index  int
+	audio  int
+	dir    string
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	lastUsed time.Time
+	done     bool
+	err      error
+	stderr   *tailBuffer
+}
+
+// New creates a manager and starts its idle-session janitor.
+func New(cfg Config) *Manager {
+	if cfg.VideoMode == "" {
+		cfg.VideoMode = envOr("FFHLS_VIDEO", "auto")
+	}
+	if cfg.SegmentSeconds <= 0 {
+		cfg.SegmentSeconds = 6
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 15 * time.Minute
+	}
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = 90 * time.Second
+	}
+	if cfg.Dir == "" {
+		cfg.Dir = envOr("FFHLS_DIR", filepath.Join(os.TempDir(), "ffhls"))
+	}
+	m := &Manager{cfg: cfg, sessions: map[string]*session{}, stopJan: make(chan struct{})}
+	go m.janitor()
+	return m
+}
+
+// Stop kills every running ffmpeg and removes their output.
+func (m *Manager) Stop() {
+	select {
+	case <-m.stopJan:
+	default:
+		close(m.stopJan)
+	}
+	m.mu.Lock()
+	all := m.sessions
+	m.sessions = map[string]*session{}
+	m.mu.Unlock()
+	for _, s := range all {
+		s.stop()
+	}
+}
+
+// Remove stops the session of a torrent. It reports whether one existed.
+func (m *Manager) Remove(hash string) bool {
+	m.mu.Lock()
+	s := m.sessions[hash]
+	delete(m.sessions, hash)
+	m.mu.Unlock()
+	if s == nil {
+		return false
+	}
+	s.stop()
+	return true
+}
+
+func (m *Manager) janitor() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopJan:
+			return
+		case <-t.C:
+			var stale []string
+			m.mu.Lock()
+			for h, s := range m.sessions {
+				s.mu.Lock()
+				idle := time.Since(s.lastUsed)
+				s.mu.Unlock()
+				if idle > m.cfg.IdleTimeout {
+					stale = append(stale, h)
+				}
+			}
+			m.mu.Unlock()
+			for _, h := range stale {
+				log.Printf("ffhls: stopping idle session %s", h)
+				m.Remove(h)
+			}
+		}
+	}
+}
+
+func (s *session) touch() {
+	s.mu.Lock()
+	s.lastUsed = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *session) stop() {
+	s.cancel()
+	if s.cmd != nil && s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+	_ = os.RemoveAll(s.dir)
+}
+
+func (s *session) finished() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done, s.err
+}
+
+// ---------------------------------------------------------------- ffmpeg lookup
+
+// FindFFmpeg returns the ffmpeg binary path, or "" when it is not available.
+func (m *Manager) FindFFmpeg() string {
+	if m.cfg.FFmpeg != "" {
+		if _, err := os.Stat(m.cfg.FFmpeg); err == nil {
+			return m.cfg.FFmpeg
+		}
+		return ""
+	}
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		return p
+	}
+	for _, dir := range m.searchDirs() {
+		for _, name := range ffmpegNames() {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func ffmpegNames() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"ffmpeg.exe"}
+	}
+	return []string{"ffmpeg"}
+}
+
+func (m *Manager) searchDirs() []string {
+	var dirs []string
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
+	dirs = append(dirs, filepath.Dir(exe))
+	return append(dirs, m.cfg.ExtraDirs...)
+}
+
+// defaultDownloadURL returns a static ffmpeg build for the running CPU.
+func defaultDownloadURL() string {
+	const base = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v4.4.1/ffmpeg-4.4.1-"
+	switch runtime.GOARCH {
+	case "arm64":
+		return base + "linux-arm-64.zip"
+	case "arm":
+		return base + "linux-armhf-32.zip"
+	case "386":
+		return base + "linux-32.zip"
+	case "amd64":
+		return base + "linux-64.zip"
+	}
+	return ""
+}
+
+// EnsureFFmpeg downloads ffmpeg in the background when it cannot be found.
+func (m *Manager) EnsureFFmpeg() {
+	if m.FindFFmpeg() != "" || m.cfg.DownloadURL == "off" {
+		return
+	}
+	m.dlMu.Lock()
+	if m.dlState == "downloading" {
+		m.dlMu.Unlock()
+		return
+	}
+	m.dlState = "downloading"
+	m.dlMu.Unlock()
+	go func() {
+		err := m.download()
+		m.dlMu.Lock()
+		defer m.dlMu.Unlock()
+		if err != nil {
+			m.dlState = "failed: " + err.Error()
+			log.Printf("ffhls: cannot download ffmpeg: %v", err)
+			return
+		}
+		m.dlState = ""
+		log.Printf("ffhls: ffmpeg downloaded and ready")
+	}()
+}
+
+func (m *Manager) downloadState() string {
+	m.dlMu.Lock()
+	defer m.dlMu.Unlock()
+	return m.dlState
+}
+
+func (m *Manager) download() error {
+	link := m.cfg.DownloadURL
+	if link == "" {
+		link = defaultDownloadURL()
+	}
+	if link == "" {
+		return errors.New("no ffmpeg build for this CPU")
+	}
+	log.Printf("ffhls: ffmpeg not found, downloading %s", link)
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Get(link)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download status %s", resp.Status)
+	}
+	tmp, err := os.CreateTemp("", "ffmpeg-*.zip")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	zr, err := zip.OpenReader(tmp.Name())
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	var zf *zip.File
+	for _, f := range zr.File {
+		base := strings.ToLower(path.Base(f.Name))
+		if base == "ffmpeg" || base == "ffmpeg.exe" {
+			zf = f
+			break
+		}
+	}
+	if zf == nil {
+		return errors.New("no ffmpeg in the archive")
+	}
+	var lastErr error
+	for _, dir := range m.searchDirs() {
+		if err := extractTo(zf, filepath.Join(dir, ffmpegNames()[0])); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no folder to save ffmpeg to")
+	}
+	return lastErr
+}
+
+func extractTo(zf *zip.File, dst string) error {
+	rc, err := zf.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	part := dst + ".part"
+	out, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, rc); err != nil {
+		out.Close()
+		os.Remove(part)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(part)
+		return err
+	}
+	if err := os.Chmod(part, 0o755); err != nil {
+		os.Remove(part)
+		return err
+	}
+	return os.Rename(part, dst)
+}
+
+// ---------------------------------------------------------------- HTTP handlers
+
+// Echo answers /gst/echo. Lampa treats any successful answer as "transcoder
+// works", so a missing ffmpeg is reported with an error status instead.
+func (m *Manager) Echo(w http.ResponseWriter, r *http.Request) {
+	bin := m.FindFFmpeg()
+	if bin == "" {
+		m.EnsureFFmpeg()
+		msg := "ffmpeg binary not found"
+		if st := m.downloadState(); st != "" {
+			msg += " (" + st + ")"
+		}
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": msg})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-version").Output()
+	if err != nil {
+		http.Error(w, `{"error":"ffmpeg does not run"}`, http.StatusServiceUnavailable)
+		return
+	}
+	version := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	writeJSON(w, map[string]any{
+		"transcoder": "ffmpeg",
+		"ffmpeg":     map[string]any{"found": true, "works": true, "path": bin, "version": version},
+	})
+}
+
+// RemoveHandler answers /gst/remove?hash=
+func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
+	hash := r.URL.Query().Get("hash")
+	if hash == "" {
+		hash = r.URL.Query().Get("id")
+	}
+	if hash == "" {
+		http.Error(w, "hash is required", http.StatusBadRequest)
+		return
+	}
+	m.Remove(hash)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = io.WriteString(w, "ok")
+}
+
+// Master answers /gst/{hash}/master.m3u8?index=&audio= and starts ffmpeg when
+// needed. It waits until the first segment exists.
+func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
+	q := r.URL.Query()
+	index := atoiDefault(q.Get("index"), 1)
+	audio := atoiDefault(q.Get("audio"), 0)
+
+	s, err := m.session(hash, index, audio)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.touch()
+
+	deadline := time.Now().Add(m.cfg.StartTimeout)
+	playlist := filepath.Join(s.dir, "index.m3u8")
+	for {
+		if data, err := os.ReadFile(playlist); err == nil && bytes.Contains(data, []byte("#EXTINF")) {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(fixPlaylist(data))
+			return
+		}
+		if done, derr := s.finished(); done {
+			msg := "ffmpeg stopped before producing video"
+			if derr != nil {
+				msg += ": " + derr.Error()
+			}
+			if tail := s.stderr.String(); tail != "" {
+				msg += "\n" + tail
+			}
+			m.Remove(hash)
+			http.Error(w, msg, http.StatusBadGateway)
+			return
+		}
+		if time.Now().After(deadline) {
+			http.Error(w, "timeout waiting for the first segment", http.StatusGatewayTimeout)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+// File serves init.mp4, segments, and playlist refreshes below /gst/{hash}/.
+// name is the path after the hash, e.g. "init.mp4" or "seg/00001.m4s".
+func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string) {
+	m.mu.Lock()
+	s := m.sessions[hash]
+	m.mu.Unlock()
+	if s == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.touch()
+
+	name = strings.TrimPrefix(path.Clean("/"+name), "/")
+	if name == "" || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Join(s.dir, filepath.FromSlash(name))
+	if rel, err := filepath.Rel(s.dir, full); err != nil || strings.HasPrefix(rel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+
+	// A segment may be requested a moment before ffmpeg has finished writing it.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		f, err := os.Open(full)
+		if err == nil {
+			defer f.Close()
+			st, serr := f.Stat()
+			if serr == nil && !st.IsDir() {
+				switch {
+				case strings.HasSuffix(name, ".m3u8"):
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+					w.Header().Set("Cache-Control", "no-store")
+				case strings.HasSuffix(name, ".m4s"):
+					w.Header().Set("Content-Type", "video/iso.segment")
+				case strings.HasSuffix(name, ".mp4"):
+					w.Header().Set("Content-Type", "video/mp4")
+				}
+				http.ServeContent(w, r, name, st.ModTime(), f)
+				return
+			}
+		}
+		if done, _ := s.finished(); done || time.Now().After(deadline) {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// ---------------------------------------------------------------- sessions
+
+func (m *Manager) session(hash string, index, audio int) (*session, error) {
+	if !validHash(hash) {
+		return nil, errors.New("bad hash")
+	}
+	bin := m.FindFFmpeg()
+	if bin == "" {
+		return nil, errors.New("ffmpeg binary not found (put ffmpeg next to the server or into PATH)")
+	}
+
+	// startMu serialises session creation (probing can take a while) without
+	// blocking requests for other torrents, which only need m.mu briefly.
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
+	m.mu.Lock()
+	old := m.sessions[hash]
+	m.mu.Unlock()
+	if old != nil {
+		done, derr := old.finished()
+		// A session that ended cleanly keeps its complete output, so reuse it.
+		// Only a failed one (or one for another file/audio track) is restarted.
+		if old.index == index && old.audio == audio && (!done || derr == nil) {
+			return old, nil
+		}
+		m.Remove(hash)
+	}
+
+	base := ""
+	if m.cfg.BaseURL != nil {
+		base = strings.TrimRight(m.cfg.BaseURL(), "/")
+	}
+	if base == "" {
+		return nil, errors.New("server address is unknown")
+	}
+	input := fmt.Sprintf("%s/stream/file?link=%s&index=%d&play", base, url.QueryEscape(hash), index)
+
+	dir := filepath.Join(m.cfg.Dir, hash)
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(filepath.Join(dir, "seg"), 0o755); err != nil {
+		return nil, err
+	}
+
+	info := probe(bin, input)
+	args := m.buildArgs(input, info, audio)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	tail := &tailBuffer{max: 4000}
+	cmd.Stderr = tail
+	log.Printf("ffhls: start %s index=%d audio=%d video=%q audio=%q", hash, index, audio, info.video, info.audioCodec(audio))
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+
+	s := &session{hash: hash, index: index, audio: audio, dir: dir, cmd: cmd, cancel: cancel, lastUsed: time.Now(), stderr: tail}
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		s.done = true
+		if err != nil && ctx.Err() == nil {
+			s.err = err
+			log.Printf("ffhls: ffmpeg for %s ended with error: %v\n%s", hash, err, tail.String())
+		}
+		s.mu.Unlock()
+	}()
+	m.mu.Lock()
+	m.sessions[hash] = s
+	m.mu.Unlock()
+	return s, nil
+}
+
+func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
+	args := []string{
+		"-hide_banner", "-loglevel", "warning", "-nostdin",
+		"-fflags", "+genpts",
+		"-i", input,
+		"-map", "0:v:0",
+		"-map", fmt.Sprintf("0:a:%d?", audio),
+	}
+
+	// video
+	switch m.videoMode(info) {
+	case "h264":
+		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+			"-g", "50", "-sc_threshold", "0")
+	default:
+		args = append(args, "-c:v", "copy")
+	}
+
+	// audio: AAC is kept as is, everything else becomes stereo AAC
+	if strings.EqualFold(info.audioCodec(audio), "aac") {
+		args = append(args, "-c:a", "copy")
+	} else {
+		args = append(args, "-c:a", "aac", "-b:a", "192k", "-ac", "2")
+	}
+
+	args = append(args,
+		"-sn", "-dn",
+		"-f", "hls",
+		"-hls_time", strconv.Itoa(m.cfg.SegmentSeconds),
+		"-hls_playlist_type", "event",
+		"-hls_list_size", "0",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_segment_filename", "seg/%05d.m4s",
+		"-hls_flags", "independent_segments",
+		"index.m3u8",
+	)
+	return args
+}
+
+func (m *Manager) videoMode(info mediaInfo) string {
+	switch strings.ToLower(m.cfg.VideoMode) {
+	case "copy":
+		return "copy"
+	case "h264":
+		return "h264"
+	}
+	switch strings.ToLower(info.video) {
+	case "", "h264", "hevc", "vp9", "av1":
+		return "copy"
+	default: // mpeg4 (xvid/divx), msmpeg4, mpeg2video, wmv, vc1 ... browsers cannot play these
+		return "h264"
+	}
+}
+
+// fixPlaylist makes segment URIs point into seg/ (ffmpeg writes bare file
+// names into the playlist while the files live in the seg subdirectory).
+func fixPlaylist(data []byte) []byte {
+	lines := strings.Split(string(data), "\n")
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "#") || strings.Contains(t, "/") {
+			continue
+		}
+		lines[i] = "seg/" + t
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+// ---------------------------------------------------------------- probing
+
+type mediaInfo struct {
+	video  string
+	audios []string
+}
+
+func (i mediaInfo) audioCodec(n int) string {
+	if n >= 0 && n < len(i.audios) {
+		return i.audios[n]
+	}
+	if len(i.audios) > 0 {
+		return i.audios[0]
+	}
+	return ""
+}
+
+var streamRe = regexp.MustCompile(`Stream #\d+:\d+[^:]*: (Video|Audio): ([A-Za-z0-9_]+)`)
+
+// probe asks ffmpeg itself (no ffprobe needed) which codecs the input has.
+func probe(bin, input string) mediaInfo {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-nostdin", "-i", input).CombinedOutput()
+	return parseProbe(string(out))
+}
+
+func parseProbe(out string) mediaInfo {
+	var info mediaInfo
+	for _, m := range streamRe.FindAllStringSubmatch(out, -1) {
+		switch m[1] {
+		case "Video":
+			if info.video == "" {
+				info.video = m[2]
+			}
+		case "Audio":
+			info.audios = append(info.audios, m[2])
+		}
+	}
+	return info
+}
+
+// ---------------------------------------------------------------- helpers
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = t.buf[len(t.buf)-t.max:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
+}
+
+var hashRe = regexp.MustCompile(`^[A-Za-z0-9]{8,64}$`)
+
+func validHash(h string) bool { return hashRe.MatchString(h) }
+
+func atoiDefault(s string, def int) int {
+	if n, err := strconv.Atoi(s); err == nil && n >= 0 {
+		return n
+	}
+	return def
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
