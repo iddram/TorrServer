@@ -65,8 +65,9 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete ffmpeg-android --yes --cleanup-tag || true
           gh release create ffmpeg-android dist/ffmpeg-arm64 dist/ffprobe-arm64 \
-            --title "ffmpeg for Android arm64" \
+            --target "$GITHUB_SHA" --title "ffmpeg for Android arm64" \
             --notes "ffmpeg ${FFMPEG_BRANCH} + libx264, built against Android libc by ffmpeg_android.yml"
