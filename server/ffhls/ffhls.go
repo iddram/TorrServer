@@ -68,6 +68,9 @@ type Config struct {
 type Manager struct {
 	cfg Config
 
+	reqMu    sync.Mutex
+	reqLog   []string
+	starts   int
 	dlMu     sync.Mutex
 	dlState  string // "", "downloading", "failed: ..."
 	startMu  sync.Mutex
@@ -86,6 +89,7 @@ type session struct {
 
 	mu       sync.Mutex
 	lastUsed time.Time
+	started  time.Time
 	done     bool
 	err      error
 	stderr   *tailBuffer
@@ -140,6 +144,22 @@ func (m *Manager) Remove(hash string) bool {
 	}
 	s.stop()
 	return true
+}
+
+func (m *Manager) logReq(r *http.Request) {
+	m.reqMu.Lock()
+	defer m.reqMu.Unlock()
+	line := time.Now().Format("15:04:05") + " " + r.Method + " " + r.URL.Path
+	if q := r.URL.Query(); q.Get("index") != "" || q.Get("audio") != "" {
+		line += "?index=" + q.Get("index") + "&audio=" + q.Get("audio")
+	}
+	if rg := r.Header.Get("Range"); rg != "" {
+		line += " " + rg
+	}
+	m.reqLog = append(m.reqLog, line)
+	if len(m.reqLog) > 60 {
+		m.reqLog = m.reqLog[len(m.reqLog)-60:]
+	}
 }
 
 func (m *Manager) janitor() {
@@ -492,18 +512,24 @@ func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
 		item := map[string]any{
 			"hash": s.hash, "index": s.index, "audio": s.audio,
 			"done": done, "segments": segs, "idle": idle,
-			"ffmpeg_stderr": s.stderr.String(),
+			"age":           time.Since(s.started).Round(time.Second).String(),
+			"ffmpeg_stderr": tailOf(s.stderr.String(), 3500),
 		}
 		if err != nil {
 			item["error"] = err.Error()
 		}
 		list = append(list, item)
 	}
-	writeJSON(w, map[string]any{"sessions": list})
+	m.reqMu.Lock()
+	reqs := append([]string(nil), m.reqLog...)
+	starts := m.starts
+	m.reqMu.Unlock()
+	writeJSON(w, map[string]any{"sessions": list, "ffmpeg_starts": starts, "recent_requests": reqs})
 }
 
 // RemoveHandler answers /gst/remove?hash=
 func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
+	m.logReq(r)
 	hash := r.URL.Query().Get("hash")
 	if hash == "" {
 		hash = r.URL.Query().Get("id")
@@ -520,6 +546,7 @@ func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
 // Master answers /gst/{hash}/master.m3u8?index=&audio= and starts ffmpeg when
 // needed. It waits until the first segment exists.
 func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
+	m.logReq(r)
 	q := r.URL.Query()
 	index := atoiDefault(q.Get("index"), 1)
 	audio := atoiDefault(q.Get("audio"), 0)
@@ -567,6 +594,7 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 // File serves init.mp4, segments, and playlist refreshes below /gst/{hash}/.
 // name is the path after the hash, e.g. "init.mp4" or "seg/00001.m4s".
 func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string) {
+	m.logReq(r)
 	m.mu.Lock()
 	s := m.sessions[hash]
 	m.mu.Unlock()
@@ -670,7 +698,7 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
-	tail := &tailBuffer{max: 4000}
+	tail := &tailBuffer{max: 8000}
 	cmd.Stderr = tail
 	log.Printf("ffhls: start %s index=%d audio=%d video=%q audio=%q", hash, index, audio, info.video, info.audioCodec(audio))
 	if err := cmd.Start(); err != nil {
@@ -679,7 +707,7 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		return nil, err
 	}
 
-	s := &session{hash: hash, index: index, audio: audio, dir: dir, cmd: cmd, cancel: cancel, lastUsed: time.Now(), stderr: tail}
+	s := &session{hash: hash, index: index, audio: audio, dir: dir, cmd: cmd, cancel: cancel, lastUsed: time.Now(), started: time.Now(), stderr: tail}
 	go func() {
 		err := cmd.Wait()
 		s.mu.Lock()
@@ -693,12 +721,15 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	m.mu.Lock()
 	m.sessions[hash] = s
 	m.mu.Unlock()
+	m.reqMu.Lock()
+	m.starts++
+	m.reqMu.Unlock()
 	return s, nil
 }
 
 func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 	args := []string{
-		"-hide_banner", "-loglevel", "warning", "-nostdin",
+		"-hide_banner", "-loglevel", "info", "-stats_period", "5", "-nostdin",
 		"-fflags", "+genpts",
 		"-i", input,
 		"-map", "0:v:0",
@@ -837,6 +868,13 @@ func (t *tailBuffer) String() string {
 var hashRe = regexp.MustCompile(`^[A-Za-z0-9]{8,64}$`)
 
 func validHash(h string) bool { return hashRe.MatchString(h) }
+
+func tailOf(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}
 
 func atoiDefault(s string, def int) int {
 	if n, err := strconv.Atoi(s); err == nil && n >= 0 {
