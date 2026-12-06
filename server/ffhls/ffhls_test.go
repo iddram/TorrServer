@@ -432,3 +432,130 @@ func seekCase(t *testing.T, ext string, video []string) {
 	}
 	_ = m
 }
+
+// zero-crossing frequency estimate of the audio in a segment (mono, 8 kHz)
+func toneOf(t *testing.T, ffmpeg, file string) float64 {
+	t.Helper()
+	out, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", file,
+		"-t", "2", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-").Output()
+	if err != nil || len(out) < 2000 {
+		t.Fatalf("decode %s: %v (%d bytes)", file, err, len(out))
+	}
+	n := len(out) / 2
+	cross := 0
+	prev := int16(0)
+	for i := 0; i < n; i++ {
+		v := int16(uint16(out[2*i]) | uint16(out[2*i+1])<<8)
+		if (prev < 0 && v >= 0) || (prev >= 0 && v < 0) {
+			cross++
+		}
+		prev = v
+	}
+	return float64(cross) / 2 / (float64(n) / 8000)
+}
+
+func TestAudioTracksSwitching(t *testing.T) {
+	ffmpeg := ffmpegOrSkip(t)
+	tmp := t.TempDir()
+	sample := filepath.Join(tmp, "multi.mkv")
+	if b, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc=duration=120:size=320x240:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=120:sample_rate=48000",
+		"-f", "lavfi", "-i", "sine=frequency=880:duration=120:sample_rate=48000",
+		"-f", "lavfi", "-i", "sine=frequency=1320:duration=120:sample_rate=48000",
+		"-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
+		"-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "ac3", "-b:a", "192k",
+		"-metadata:s:a:0", "language=rus", "-metadata:s:a:0", "title=Первый перевод",
+		"-metadata:s:a:1", "language=eng", "-metadata:s:a:1", `title=Second "dub"`,
+		"-metadata:s:a:2", "language=ukr",
+		sample).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v\n%s", err, b)
+	}
+	srv, m := fakeServer(t, sample)
+	mux := srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		m.Video(w, r, r.PathValue("hash"))
+	})
+	mux.HandleFunc("GET /gst/{hash}/audio/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.Audio(w, r, r.PathValue("hash"), r.PathValue("name"))
+	})
+	base := srv.URL + "/gst/" + testHash + "/"
+
+	code, master := get(t, base+"master.m3u8?index=1&audio=1")
+	if code != 200 {
+		t.Fatalf("master %d: %s", code, master)
+	}
+	ms := string(master)
+	if strings.Count(ms, "#EXT-X-MEDIA:TYPE=AUDIO") != 3 || !strings.Contains(ms, "video.m3u8") {
+		t.Fatalf("not a multivariant playlist:\n%s", ms)
+	}
+	if !strings.Contains(ms, `NAME="Первый перевод"`) || !strings.Contains(ms, `NAME="Second 'dub'"`) ||
+		!strings.Contains(ms, `LANGUAGE="rus"`) || !strings.Contains(ms, `NAME="UKR ac3 mono"`) {
+		t.Fatalf("track names are wrong:\n%s", ms)
+	}
+	// the track asked for in the URL is the default one
+	lines := strings.Split(ms, "\n")
+	if !strings.Contains(lines[2], "audio/0.m3u8") || !strings.Contains(lines[2], "DEFAULT=NO") ||
+		!strings.Contains(lines[3], "DEFAULT=YES") {
+		t.Fatalf("default track is wrong:\n%s", ms)
+	}
+
+	// video rendition carries no audio
+	_, vpl := get(t, base+"video.m3u8")
+	if !bytes.Contains(vpl, []byte("seg/00000.ts")) || !bytes.Contains(vpl, []byte("#EXT-X-ENDLIST")) {
+		t.Fatalf("video playlist:\n%s", vpl)
+	}
+	code, vseg := get(t, base+"seg/00001.ts")
+	if code != 200 {
+		t.Fatalf("video segment %d", code)
+	}
+	vf := filepath.Join(tmp, "v1.ts")
+	_ = os.WriteFile(vf, vseg, 0o644)
+	if info := probeFile(t, ffmpeg, vf); info.video != "h264" || len(info.audios) != 0 {
+		t.Fatalf("video segment holds %v / %v", info.video, info.audios)
+	}
+
+	// audio playlists and segments: each track has its own tone
+	_, apl := get(t, base+"audio/2.m3u8")
+	if !bytes.Contains(apl, []byte("\n2/00000.ts")) || !bytes.Contains(apl, []byte("#EXT-X-ENDLIST")) {
+		t.Fatalf("audio playlist:\n%s", apl)
+	}
+	segStart := func(i int) float64 { return float64(i) * 6 }
+	check := func(track, i int, wantHz float64) {
+		t.Helper()
+		code, seg := get(t, fmt.Sprintf("%saudio/%d/%05d.ts", base, track, i))
+		if code != 200 || len(seg) == 0 {
+			t.Fatalf("audio %d seg %d: status %d len %d", track, i, code, len(seg))
+		}
+		f := filepath.Join(tmp, fmt.Sprintf("a%d_%d.ts", track, i))
+		_ = os.WriteFile(f, seg, 0o644)
+		info := probeFile(t, ffmpeg, f)
+		if info.video != "" || len(info.audios) != 1 || info.audios[0] != "aac" {
+			t.Fatalf("audio %d seg %d codecs: %v %v", track, i, info.video, info.audios)
+		}
+		if hz := toneOf(t, ffmpeg, f); hz < wantHz*0.95 || hz > wantHz*1.05 {
+			t.Fatalf("audio %d seg %d: tone %.0f Hz, want %.0f", track, i, hz, wantHz)
+		}
+		if st := startOf(t, ffmpeg, f); st < segStart(i)-0.3 || st > segStart(i)+0.3 {
+			t.Fatalf("audio %d seg %d starts at %.2f, want %.2f", track, i, st, segStart(i))
+		}
+		t.Logf("audio track %d, segment %d ok", track, i)
+	}
+	freq := []float64{440, 880, 1320}
+	check(1, 0, freq[1])
+	check(1, 1, freq[1])
+	check(2, 8, freq[2]) // switch to another track in another place
+	check(2, 9, freq[2])
+	check(0, 3, freq[0]) // and back, behind the current position
+	check(1, 17, freq[1])
+	check(1, 19, freq[1])
+
+	// the video keeps working after all the switching
+	if code, _ := get(t, base+"seg/00005.ts"); code != 200 {
+		t.Fatalf("video segment after switching: %d", code)
+	}
+	if code, _ := get(t, base+"audio/7/00000.ts"); code != 404 {
+		t.Fatalf("unknown audio track = %d, want 404", code)
+	}
+}

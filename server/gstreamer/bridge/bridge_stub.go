@@ -30,6 +30,12 @@ func SetupRoute(route gin.IRouter) {
 	route.GET("/gst/:hash/master.m3u8", func(c *gin.Context) {
 		manager.Master(c.Writer, c.Request, c.Param("hash"))
 	})
+	route.GET("/gst/:hash/video.m3u8", func(c *gin.Context) {
+		manager.Video(c.Writer, c.Request, c.Param("hash"))
+	})
+	route.GET("/gst/:hash/audio/*name", func(c *gin.Context) {
+		manager.Audio(c.Writer, c.Request, c.Param("hash"), c.Param("name"))
+	})
 	route.GET("/gst/:hash/init.mp4", func(c *gin.Context) {
 		manager.File(c.Writer, c.Request, c.Param("hash"), "init.mp4")
 	})

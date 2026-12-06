@@ -47,6 +47,9 @@
   файлов с перекодируемым видео (например, AVI) сегменты нарезаются ровной сеткой по 6 секунд. Нужный
   кусок нарезается по запросу, ffmpeg ставится на паузу, когда уходит далеко вперёд от плеера.
   MP4 с копируемым видео пока играет без перемотки вперёд.
+- Звуковые дорожки: если в файле больше одной дорожки (в режиме с перемоткой), плейлист объявляет их все
+  (язык, название, кодек), и плеер Lampa показывает список и переключает озвучку прямо во время просмотра.
+  Нарезается одна выбранная дорожка (AAC, стерео). Файлы с одной дорожкой работают как раньше.
 - Диагностика: `/gst/status` показывает сессии, план сегментов, скорость ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
   репозитория; другие платформы: статические сборки ffbinaries). Адрес можно переопределить переменной
@@ -82,6 +85,9 @@ AC3 audio in MKV, old xvid/divx video in AVI.
 - Seeking: for MKV the full segment list comes from the file's keyframe index (Cues); for files whose video is
   re-encoded (e.g. AVI) segments are cut on a fixed 6-second grid with forced keyframes. Segments are produced on
   demand and ffmpeg is paused when it runs far ahead of the player. MP4 with copied video plays without forward seeking.
+- Audio tracks: a file with several audio tracks (in seekable mode) is announced as a multi-audio HLS playlist
+  (language, title, codec), so Lampa's player lists the tracks and switches between them during playback. Only the
+  selected track is cut (AAC stereo). Single-track files work as before.
 - Diagnostics: `/gst/status` shows sessions, the segment plan, ffmpeg speed and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;
   other platforms: static builds from ffbinaries). Override with `FFHLS_FFMPEG_URL`. Seeking can be disabled with

@@ -2,15 +2,22 @@
 // ("gst") transcoder. It speaks the subset of the /gst/... HTTP protocol that
 // Lampa uses:
 //
-//	GET /gst/echo                         - availability check
-//	GET /gst/{hash}/master.m3u8?index=&audio=
-//	GET /gst/{hash}/init.mp4
-//	GET /gst/{hash}/seg/{name}
-//	GET /gst/remove?hash=
+//	GET /gst/echo                              - availability check
+//	GET /gst/status                            - diagnostics (sessions, ffmpeg state)
+//	GET /gst/remove?hash=                      - stop a session
+//	GET /gst/{hash}/master.m3u8?index=&audio=  - start a session, get the playlist
+//	GET /gst/{hash}/video.m3u8                 - video rendition (several audio tracks)
+//	GET /gst/{hash}/audio/{n}.m3u8             - playlist of audio track n
+//	GET /gst/{hash}/audio/{n}/{i}.ts           - segment i of audio track n
+//	GET /gst/{hash}/seg/{i}.ts                 - video segment i
 //
-// For every torrent file it starts one ffmpeg process that reads the file from
-// TorrServer's own /stream endpoint and writes an fMP4 HLS stream: the video is
-// copied when a browser can play it, the audio is converted to AAC.
+// ffmpeg reads the torrent file from TorrServer's own /stream endpoint. Video that
+// a browser can play is copied, other video is re-encoded to H.264, audio becomes AAC.
+//
+// Two modes exist. When a keyframe index is available (Matroska Cues) or the video is
+// re-encoded anyway, the whole movie is announced as a complete VOD playlist and
+// segments are cut on demand, so the player can seek anywhere and switch audio tracks
+// (vod.go). Otherwise one ffmpeg writes a growing live-style playlist (no forward seeking).
 //
 // The package only uses the standard library so it can be tested on its own.
 package ffhls
@@ -52,7 +59,8 @@ type Config struct {
 	VideoMode string
 	// SegmentSeconds is the HLS segment length. Default 6.
 	SegmentSeconds int
-	// IdleTimeout stops sessions nobody has requested anything from. Default 15m.
+	// IdleTimeout stops sessions nobody has requested anything from. Default 60m
+	// (a paused movie must still be there after a long break).
 	IdleTimeout time.Duration
 	// StartTimeout is how long master.m3u8 waits for the first segment. Default 90s.
 	StartTimeout time.Duration
@@ -95,13 +103,12 @@ type session struct {
 	stderr   *tailBuffer
 
 	// seekable (VOD) mode, see vod.go
-	plan     *vodPlan
-	input    string
-	info     mediaInfo
-	jobMu    sync.Mutex
-	job      *vodJob
-	lastReq  int
-	restarts map[int]int
+	plan    *vodPlan
+	input   string
+	info    mediaInfo
+	jobMu   sync.Mutex
+	streams map[string]*vstream
+	closed  bool // stop() was called; no new ffmpeg may be started
 }
 
 // New creates a manager and starts its idle-session janitor.
@@ -113,7 +120,7 @@ func New(cfg Config) *Manager {
 		cfg.SegmentSeconds = 6
 	}
 	if cfg.IdleTimeout <= 0 {
-		cfg.IdleTimeout = 15 * time.Minute
+		cfg.IdleTimeout = 60 * time.Minute
 	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = 90 * time.Second
@@ -122,8 +129,23 @@ func New(cfg Config) *Manager {
 		cfg.Dir = envOr("FFHLS_DIR", filepath.Join(os.TempDir(), "ffhls"))
 	}
 	m := &Manager{cfg: cfg, sessions: map[string]*session{}, stopJan: make(chan struct{})}
+	m.removeStaleDirs()
 	go m.janitor()
 	return m
+}
+
+// removeStaleDirs deletes session folders a previous run left behind (after a crash or
+// a kill). Only folders named like a torrent hash are touched.
+func (m *Manager) removeStaleDirs() {
+	ents, err := os.ReadDir(m.cfg.Dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() && validHash(e.Name()) {
+			_ = os.RemoveAll(filepath.Join(m.cfg.Dir, e.Name()))
+		}
+	}
 }
 
 // Stop kills every running ffmpeg and removes their output.
@@ -210,15 +232,18 @@ func (s *session) stop() {
 		_ = s.cmd.Process.Kill()
 	}
 	s.jobMu.Lock()
-	if s.job != nil {
-		if s.job.stopped {
-			_ = resumeProc(s.job.cmd.Process)
+	s.closed = true
+	for _, st := range s.streams {
+		if st.job != nil {
+			if st.job.stopped {
+				_ = resumeProc(st.job.cmd.Process)
+			}
+			st.job.cancel()
+			if st.job.cmd.Process != nil {
+				_ = st.job.cmd.Process.Kill()
+			}
+			st.job = nil
 		}
-		s.job.cancel()
-		if s.job.cmd.Process != nil {
-			_ = s.job.cmd.Process.Kill()
-		}
-		s.job = nil
 	}
 	s.jobMu.Unlock()
 	_ = os.RemoveAll(s.dir)
@@ -544,16 +569,22 @@ func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
 			item["plan_segments"] = len(s.plan.segs)
 			item["plan_duration"] = int(s.plan.duration)
 			s.jobMu.Lock()
-			if s.job != nil {
-				item["job_start"] = s.job.start
-				item["job_paused"] = s.job.stopped
-				item["job_done"] = s.job.done
-				if s.job.err != nil {
-					item["job_error"] = s.job.err.Error()
+			item["audio_tracks"] = len(s.info.audios)
+			streams := []map[string]any{}
+			for _, st := range s.streams {
+				e := map[string]any{"stream": st.key, "last_requested": st.lastReq}
+				if st.job != nil {
+					e["job_start"] = st.job.start
+					e["job_paused"] = st.job.stopped
+					e["job_done"] = st.job.done
+					if st.job.err != nil {
+						e["job_error"] = st.job.err.Error()
+					}
+					e["ffmpeg_stderr"] = tailOf(st.job.stderr.String(), 2500)
 				}
-				item["ffmpeg_stderr"] = tailOf(s.job.stderr.String(), 3500)
+				streams = append(streams, e)
 			}
-			item["last_requested"] = s.lastReq
+			item["streams"] = streams
 			s.jobMu.Unlock()
 		}
 		list = append(list, item)
@@ -597,9 +628,11 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 	s.touch()
 
 	if s.plan != nil {
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(s.plan.playlist())
+		if s.multi() {
+			writePlaylist(w, s.multivariant())
+		} else {
+			writePlaylist(w, s.plan.playlist())
+		}
 		return
 	}
 
@@ -656,7 +689,10 @@ func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string
 			http.NotFound(w, r)
 			return
 		}
-		m.vodServe(w, r, s, n)
+		s.jobMu.Lock()
+		st := s.videoStream()
+		s.jobMu.Unlock()
+		m.vodServe(w, r, s, st, n)
 		return
 	}
 
@@ -772,50 +808,12 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	wg.Wait()
 
 	if ierr == nil && idx != nil {
-		plan := buildPlan(idx.keyframes, idx.duration, vodTargetSeconds)
-		gctx, gcancel := context.WithCancel(context.Background())
-		s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
-			lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
-			plan: plan, input: input, info: info}
-		log.Printf("ffhls: seekable %s index=%d: %d segments, %.0fs, video=%q audio=%q",
-			hash, index, len(plan.segs), plan.duration, info.video, info.audioCodec(audio))
-		s.jobMu.Lock()
-		err := m.startJob(s, 0)
-		s.jobMu.Unlock()
-		if err != nil {
-			gcancel()
-			_ = os.RemoveAll(dir)
-			return nil, err
-		}
-		go m.vodGovernor(s, gctx)
-		m.mu.Lock()
-		m.sessions[hash] = s
-		m.mu.Unlock()
-		return s, nil
+		return m.startVod(hash, index, audio, dir, input, info, buildPlan(idx.keyframes, idx.duration, vodTargetSeconds), "keyframe index")
 	}
 	// No keyframe index (AVI, MP4, Matroska without Cues). When the video is re-encoded
 	// anyway, keyframes can be forced on a fixed grid and the file cut accordingly.
 	if wantSeek && info.duration > 30 && m.videoMode(info) == "h264" {
-		plan := gridPlan(info.duration, vodTargetSeconds)
-		gctx, gcancel := context.WithCancel(context.Background())
-		s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
-			lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
-			plan: plan, input: input, info: info}
-		log.Printf("ffhls: seekable (grid) %s index=%d: %d segments, %.0fs, video=%q audio=%q (%v)",
-			hash, index, len(plan.segs), plan.duration, info.video, info.audioCodec(audio), ierr)
-		s.jobMu.Lock()
-		err := m.startJob(s, 0)
-		s.jobMu.Unlock()
-		if err != nil {
-			gcancel()
-			_ = os.RemoveAll(dir)
-			return nil, err
-		}
-		go m.vodGovernor(s, gctx)
-		m.mu.Lock()
-		m.sessions[hash] = s
-		m.mu.Unlock()
-		return s, nil
+		return m.startVod(hash, index, audio, dir, input, info, gridPlan(info.duration, vodTargetSeconds), "fixed grid")
 	}
 	if wantSeek {
 		log.Printf("ffhls: %s has no usable index (%v); streaming without seeking", hash, ierr)
@@ -852,6 +850,29 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	m.reqMu.Lock()
 	m.starts++
 	m.reqMu.Unlock()
+	return s, nil
+}
+
+// startVod creates a seekable session whose segments are cut on demand (see vod.go).
+func (m *Manager) startVod(hash string, index, audio int, dir, input string, info mediaInfo, plan *vodPlan, how string) (*session, error) {
+	gctx, gcancel := context.WithCancel(context.Background())
+	s := &session{hash: hash, index: index, audio: audio, dir: dir, cancel: gcancel,
+		lastUsed: time.Now(), started: time.Now(), stderr: &tailBuffer{max: 10},
+		plan: plan, input: input, info: info}
+	log.Printf("ffhls: seekable (%s) %s index=%d: %d segments, %.0fs, video=%q, %d audio track(s)",
+		how, hash, index, len(plan.segs), plan.duration, info.video, len(info.audios))
+	s.jobMu.Lock()
+	err := m.startJob(s, s.videoStream(), 0)
+	s.jobMu.Unlock()
+	if err != nil {
+		gcancel()
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	go m.vodGovernor(s, gctx)
+	m.mu.Lock()
+	m.sessions[hash] = s
+	m.mu.Unlock()
 	return s, nil
 }
 
@@ -929,9 +950,16 @@ func fixPlaylist(data []byte) []byte {
 // ---------------------------------------------------------------- probing
 
 type mediaInfo struct {
-	video    string
-	audios   []string
-	duration float64 // seconds, 0 if unknown
+	video     string
+	audios    []string
+	audioMeta []audioMeta // same order as audios
+	duration  float64     // seconds, 0 if unknown
+	bitrate   int         // kb/s of the whole file, 0 if unknown
+}
+
+// audioMeta describes an audio track the way a player lists it.
+type audioMeta struct {
+	lang, title, codec, layout string
 }
 
 func (i mediaInfo) audioCodec(n int) string {
@@ -956,6 +984,13 @@ func probe(bin, input string) mediaInfo {
 
 var probeDurRe = regexp.MustCompile(`Duration: (\d+):(\d+):(\d+(?:\.\d+)?)`)
 
+var (
+	probeBitrateRe = regexp.MustCompile(`bitrate: (\d+) kb/s`)
+	probeLangRe    = regexp.MustCompile(`Stream #\d+:\d+\((\w+)\)`)
+	probeLayoutRe  = regexp.MustCompile(`Audio: [^,]+, \d+ Hz, ([^,]+)`)
+	probeTitleRe   = regexp.MustCompile(`^\s+title\s*:\s*(.+?)\s*$`)
+)
+
 func parseProbe(out string) mediaInfo {
 	var info mediaInfo
 	if d := probeDurRe.FindStringSubmatch(out); d != nil {
@@ -964,14 +999,36 @@ func parseProbe(out string) mediaInfo {
 		sec, _ := strconv.ParseFloat(d[3], 64)
 		info.duration = h*3600 + m*60 + sec
 	}
-	for _, m := range streamRe.FindAllStringSubmatch(out, -1) {
-		switch m[1] {
-		case "Video":
-			if info.video == "" {
-				info.video = m[2]
+	if b := probeBitrateRe.FindStringSubmatch(out); b != nil {
+		info.bitrate, _ = strconv.Atoi(b[1])
+	}
+	cur := -1 // index in audioMeta of the stream whose metadata is being read
+	for _, line := range strings.Split(out, "\n") {
+		if m := streamRe.FindStringSubmatch(line); m != nil {
+			cur = -1
+			switch m[1] {
+			case "Video":
+				if info.video == "" {
+					info.video = m[2]
+				}
+			case "Audio":
+				meta := audioMeta{codec: m[2]}
+				if l := probeLangRe.FindStringSubmatch(line); l != nil && l[1] != "und" {
+					meta.lang = l[1]
+				}
+				if l := probeLayoutRe.FindStringSubmatch(line); l != nil {
+					meta.layout = strings.TrimSpace(l[1])
+				}
+				info.audios = append(info.audios, m[2])
+				info.audioMeta = append(info.audioMeta, meta)
+				cur = len(info.audioMeta) - 1
 			}
-		case "Audio":
-			info.audios = append(info.audios, m[2])
+			continue
+		}
+		if cur >= 0 && info.audioMeta[cur].title == "" {
+			if t := probeTitleRe.FindStringSubmatch(line); t != nil {
+				info.audioMeta[cur].title = t[1]
+			}
 		}
 	}
 	return info
