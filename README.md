@@ -65,6 +65,40 @@ ffmpeg для Android (arm64, Bionic, с libx264) собирает workflow `ffm
 `ffmpeg-android`. Обычные статические сборки ffmpeg под Android не запускаются (системный фильтр вызовов
 завершает процесс с «bad system call»).
 
+### English summary
+
+This is a personal fork of [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (GPL-3, see `LICENSE`).
+It lets [Lampa](https://github.com/yumata/lampa-source) play torrents on any device in a home network through
+TorrServer running on an Android phone (the TorrServe app), including files a browser cannot play by itself:
+AC3 audio in MKV, old xvid/divx video in AVI.
+
+**What changed**
+
+- Package `server/ffhls`: ffmpeg-based transcoding to HLS (MPEG-TS segments), exposed through the same
+  `/gst/...` routes Lampa already uses (`/gst/echo`, `/gst/{hash}/master.m3u8`, `/gst/remove`), so enabling
+  "Transcoding" in Lampa is enough. GStreamer is not needed. (Upstream GStreamer builds do not cover Android.)
+- H.264/H.265/VP9/AV1 video is copied, non-AAC audio is converted to AAC, old video codecs (mpeg4, xvid, etc.)
+  are re-encoded to H.264.
+- Seeking: for MKV the full segment list comes from the file's keyframe index (Cues); for files whose video is
+  re-encoded (e.g. AVI) segments are cut on a fixed 6-second grid with forced keyframes. Segments are produced on
+  demand and ffmpeg is paused when it runs far ahead of the player. MP4 with copied video plays without forward seeking.
+- Diagnostics: `/gst/status` shows sessions, the segment plan, ffmpeg speed and recent requests.
+- ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;
+  other platforms: static builds from ffbinaries). Override with `FFHLS_FFMPEG_URL`. Seeking can be disabled with
+  `FFHLS_SEEK=off`; the video mode is set with `FFHLS_VIDEO` (`auto`, `copy`, `h264`).
+
+**Build and install (Android)**
+
+1. Actions, then "Build Artifacts", Run workflow, `target` = `android`.
+2. Download the `binaries-android` artifact and extract `TorrServer-android-arm64`.
+3. Put it into the Download folder on the phone. In the TorrServe app press "Delete local server" five times in
+   a row (within 3 seconds), then use the button that appears, "Install server from the Download folder".
+4. Check `http://<phone address>:8090/gst/echo`: it should answer with `"works":true`.
+
+The Android (arm64, Bionic, with libx264) ffmpeg is built by the `ffmpeg_android.yml` workflow and published as the
+`ffmpeg-android` release. Ordinary static ffmpeg builds do not run on Android (the system kills the process with
+"bad system call").
+
 Ниже оригинальное описание проекта.
 
 ## Introduction
