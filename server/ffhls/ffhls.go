@@ -232,6 +232,17 @@ func (m *Manager) searchDirs() []string {
 
 // defaultDownloadURL returns a static ffmpeg build for the running CPU.
 func defaultDownloadURL() string {
+	if v := os.Getenv("FFHLS_FFMPEG_URL"); v != "" {
+		return v
+	}
+	if runtime.GOOS == "android" {
+		// Static glibc builds are killed by Android's seccomp filter ("bad system call"),
+		// so Android uses a bionic build produced by .github/workflows/ffmpeg_android.yml.
+		if runtime.GOARCH == "arm64" {
+			return "https://github.com/iddram/TorrServer/releases/download/ffmpeg-android/ffmpeg-arm64"
+		}
+		return ""
+	}
 	const base = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v4.4.1/ffmpeg-4.4.1-"
 	switch runtime.GOARCH {
 	case "arm64":
@@ -272,6 +283,16 @@ func (m *Manager) EnsureFFmpeg() {
 	}()
 }
 
+// ownsBinary reports whether bin sits in one of the folders ffmpeg is downloaded to.
+func (m *Manager) ownsBinary(bin string) bool {
+	for _, dir := range m.searchDirs() {
+		if filepath.Dir(bin) == filepath.Clean(dir) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) downloadState() string {
 	m.dlMu.Lock()
 	defer m.dlMu.Unlock()
@@ -308,6 +329,32 @@ func (m *Manager) download() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	head := make([]byte, 2)
+	if f, err := os.Open(tmp.Name()); err == nil {
+		_, _ = io.ReadFull(f, head)
+		f.Close()
+	}
+	var lastErr error
+	if string(head) != "PK" {
+		// not a zip: the download is the ffmpeg binary itself
+		for _, dir := range m.searchDirs() {
+			f, err := os.Open(tmp.Name())
+			if err != nil {
+				return err
+			}
+			err = writeExec(f, filepath.Join(dir, ffmpegNames()[0]))
+			f.Close()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			return nil
+		}
+		if lastErr == nil {
+			lastErr = errors.New("no folder to save ffmpeg to")
+		}
+		return lastErr
+	}
 	zr, err := zip.OpenReader(tmp.Name())
 	if err != nil {
 		return err
@@ -324,9 +371,14 @@ func (m *Manager) download() error {
 	if zf == nil {
 		return errors.New("no ffmpeg in the archive")
 	}
-	var lastErr error
 	for _, dir := range m.searchDirs() {
-		if err := extractTo(zf, filepath.Join(dir, ffmpegNames()[0])); err != nil {
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		err = writeExec(rc, filepath.Join(dir, ffmpegNames()[0]))
+		rc.Close()
+		if err != nil {
 			lastErr = err
 			continue
 		}
@@ -338,18 +390,14 @@ func (m *Manager) download() error {
 	return lastErr
 }
 
-func extractTo(zf *zip.File, dst string) error {
-	rc, err := zf.Open()
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
+// writeExec saves r as an executable file at dst (via a temporary name).
+func writeExec(r io.Reader, dst string) error {
 	part := dst + ".part"
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, rc); err != nil {
+	if _, err := io.Copy(out, r); err != nil {
 		out.Close()
 		os.Remove(part)
 		return err
@@ -388,6 +436,15 @@ func (m *Manager) Echo(w http.ResponseWriter, r *http.Request) {
 		if len(detail) > 500 {
 			detail = detail[:500]
 		}
+		// A binary we put there ourselves that cannot run (e.g. a build for the
+		// wrong libc) is removed and fetched again from the current download URL.
+		replaced := false
+		if runtime.GOOS == "android" && m.cfg.DownloadURL != "off" && m.ownsBinary(bin) && m.downloadState() == "" {
+			if os.Remove(bin) == nil {
+				replaced = true
+				m.EnsureFFmpeg()
+			}
+		}
 		var st string
 		if fi, serr := os.Stat(bin); serr == nil {
 			st = fmt.Sprintf("size=%d mode=%v", fi.Size(), fi.Mode())
@@ -395,13 +452,14 @@ func (m *Manager) Echo(w http.ResponseWriter, r *http.Request) {
 			st = serr.Error()
 		}
 		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{
-			"error":  "ffmpeg does not run",
-			"path":   bin,
-			"stat":   st,
-			"goarch": runtime.GOARCH,
-			"goos":   runtime.GOOS,
-			"cause":  err.Error(),
-			"output": detail,
+			"error":    "ffmpeg does not run",
+			"path":     bin,
+			"stat":     st,
+			"goarch":   runtime.GOARCH,
+			"goos":     runtime.GOOS,
+			"cause":    err.Error(),
+			"output":   detail,
+			"replaced": replaced,
 		})
 		return
 	}
