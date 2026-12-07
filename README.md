@@ -59,6 +59,12 @@
   Нарезается одна выбранная дорожка (AAC, стерео). Файлы с одной дорожкой работают как раньше.
   Подпись дорожки: язык по-русски, затем название из файла и число каналов (например «Русский · DUB (iTunes) · 5.1»);
   если в названии только технические данные («AC3 2.0 @ 192 kbps»), показывается кодек и каналы («Украинский · AC3 2.0»).
+- DVD-образы (`VIDEO_TS/VTS_01_1.VOB`, `VTS_01_2.VOB` ...): фильм нарезан на куски по 1 ГБ. Любой кусок
+  `VTS_xx_N.VOB` (кроме меню `VTS_xx_0`) играет весь набор `VTS_xx_*` как один фильм с общей длительностью и
+  перемоткой (куски склеиваются протоколом `concat:` ffmpeg), с самого начала. Видео MPEG-2 переводится в H.264,
+  чересстрочная развёртка убирается (`yadif`), форма пикселя сохраняется (анаморфные 16:9 показываются верно).
+  Язык дорожек в VOB не хранится (он в `.IFO`), поэтому дорожки подписаны кодеком и каналами; картиночные
+  субтитры DVD не поддерживаются.
 - Диагностика: `/gst/status` показывает сессии, план сегментов, текущую высоту картинки, время запуска
   (`startup`), вывод ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
@@ -108,6 +114,12 @@ AC3 audio in MKV, old xvid/divx video in AVI.
   selected track is cut (AAC stereo). Single-track files work as before. A track is labelled with its language
   (in Russian), the title from the file and the channels ("Русский · DUB (iTunes) · 5.1"); titles that only repeat
   technical data ("AC3 2.0 @ 192 kbps") are replaced by codec and channels.
+- DVD images (`VIDEO_TS/VTS_01_1.VOB`, `VTS_01_2.VOB` ...): the film is cut into 1 GB pieces. Any piece
+  `VTS_xx_N.VOB` (except the menu `VTS_xx_0`) plays the whole `VTS_xx_*` set as one film from the start, with the
+  total duration and seeking (the pieces are joined with ffmpeg's `concat:` protocol). MPEG-2 video is converted to
+  H.264, interlacing is removed (`yadif`) and the pixel aspect ratio is kept (anamorphic 16:9 looks right). A VOB
+  does not store the track language (it is in the `.IFO`), so tracks are labelled with codec and channels; DVD
+  bitmap subtitles are not supported.
 - Diagnostics: `/gst/status` shows sessions, the segment plan, the current picture height, startup timings
   (`startup`), ffmpeg output and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;

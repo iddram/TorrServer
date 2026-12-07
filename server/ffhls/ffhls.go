@@ -40,6 +40,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,16 @@ type Config struct {
 	// DownloadURL is a zip with an ffmpeg binary, fetched when none is found.
 	// Empty means a built-in static build for this CPU; "off" disables it.
 	DownloadURL string
+	// Files lists the files of a torrent (nil when unknown). It is used to join
+	// the parts of a DVD (VTS_01_1.VOB, VTS_01_2.VOB ...) into one film.
+	Files func(hash string) []FileInfo
+}
+
+// FileInfo is one file of a torrent.
+type FileInfo struct {
+	ID   int // the "index" TorrServer's /stream/file takes
+	Path string
+	Size int64
 }
 
 // Manager owns all transcoding sessions.
@@ -768,6 +779,14 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 
+	// every part of a DVD title set plays the whole film, so they share one session
+	var dvd []FileInfo
+	if m.cfg.Files != nil {
+		if parts := dvdParts(m.cfg.Files(hash), index); len(parts) > 1 {
+			dvd, index = parts, parts[0].ID
+		}
+	}
+
 	m.mu.Lock()
 	old := m.sessions[hash]
 	m.mu.Unlock()
@@ -788,7 +807,20 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 	if base == "" {
 		return nil, errors.New("server address is unknown")
 	}
-	input := fmt.Sprintf("%s/stream/file?link=%s&index=%d&play", base, url.QueryEscape(hash), index)
+	fileURL := func(id int) string {
+		return fmt.Sprintf("%s/stream/file?link=%s&index=%d&play", base, url.QueryEscape(hash), id)
+	}
+	input := fileURL(index)
+	if len(dvd) > 1 {
+		// the parts are one MPEG program stream cut into 1 GB pieces: joining the bytes is
+		// how a DVD player reads them, and ffmpeg's concat protocol does exactly that
+		urls := make([]string, len(dvd))
+		for i, f := range dvd {
+			urls[i] = fileURL(f.ID)
+		}
+		input = "concat:" + strings.Join(urls, "|")
+		log.Printf("ffhls: %s is a DVD title set: %d parts joined into one film", hash, len(dvd))
+	}
 
 	dir := filepath.Join(m.cfg.Dir, hash)
 	_ = os.RemoveAll(dir)
@@ -812,6 +844,10 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		defer func() { indexTook = time.Since(t0) }()
 		if !wantSeek {
 			ierr = errors.New("disabled")
+			return
+		}
+		if len(dvd) > 1 {
+			ierr = errors.New("DVD has no keyframe index") // MPEG-PS: seek on a fixed grid
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -894,16 +930,18 @@ func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 	args := []string{
 		"-hide_banner", "-loglevel", "info", "-stats_period", "5", "-nostdin",
 		"-fflags", "+genpts",
-		"-i", input,
+	}
+	args = append(args, inputArgs(input)...)
+	args = append(args,
 		"-map", "0:v:0",
 		"-map", fmt.Sprintf("0:a:%d?", audio),
-	}
+	)
 
 	// video
 	switch m.videoMode(info) {
 	case "h264":
-		if h := startHeight(info); h > 0 {
-			args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", h))
+		if vf := videoFilter(info, startHeight(info)); vf != "" {
+			args = append(args, "-vf", vf)
 		}
 		args = append(args, "-c:v", "libx264", "-preset", x264Preset(), "-crf", "23", "-pix_fmt", "yuv420p",
 			"-g", "50", "-sc_threshold", "0")
@@ -933,6 +971,77 @@ func (m *Manager) buildArgs(input string, info mediaInfo, audio int) []string {
 		"index.m3u8",
 	)
 	return args
+}
+
+// inputArgs is "-i input"; a joined DVD ("concat:url|url") needs the protocols
+// it reads through allowed, because ffmpeg only lets concat open file and subfile.
+func inputArgs(input string) []string {
+	if strings.HasPrefix(input, "concat:") {
+		return []string{"-protocol_whitelist", "concat,file,http,https,tcp,tls,crypto", "-i", input}
+	}
+	return []string{"-i", input}
+}
+
+// videoFilter is the filter chain for re-encoded video: interlaced pictures (DVD) are
+// deinterlaced, and the picture is scaled down to height h (0: not scaled).
+func videoFilter(info mediaInfo, h int) string {
+	var f []string
+	if info.interlaced {
+		// only frames flagged as interlaced are processed; one output frame per input frame
+		f = append(f, "yadif=0:-1:1")
+	}
+	if h > 0 && (info.height == 0 || h < info.height) {
+		f = append(f, fmt.Sprintf("scale=-2:%d", h))
+	}
+	return strings.Join(f, ",")
+}
+
+// dvdRe matches the video files of a DVD title set; the menu (VTS_01_0) is left out.
+var dvdRe = regexp.MustCompile(`(?i)^vts_(\d\d)_([1-9]\d*)\.vob$`)
+
+// dvdParts returns the parts (in playing order) of the DVD title set the file with the
+// given ID belongs to, or nil when it is not part of one.
+func dvdParts(files []FileInfo, id int) []FileInfo {
+	norm := func(p string) (dir, name string) {
+		p = strings.ReplaceAll(p, "\\", "/")
+		if i := strings.LastIndex(p, "/"); i >= 0 {
+			return strings.ToLower(p[:i]), p[i+1:]
+		}
+		return "", p
+	}
+	var cur *FileInfo
+	for i := range files {
+		if files[i].ID == id {
+			cur = &files[i]
+			break
+		}
+	}
+	if cur == nil {
+		return nil
+	}
+	dir, name := norm(cur.Path)
+	m := dvdRe.FindStringSubmatch(name)
+	if m == nil {
+		return nil
+	}
+	type part struct {
+		n int
+		f FileInfo
+	}
+	var parts []part
+	for _, f := range files {
+		d, nm := norm(f.Path)
+		if x := dvdRe.FindStringSubmatch(nm); x != nil && d == dir && x[1] == m[1] {
+			n, _ := strconv.Atoi(x[2])
+			parts = append(parts, part{n, f})
+		}
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].n < parts[j].n })
+	out := make([]FileInfo, len(parts))
+	for i, p := range parts {
+		out[i] = p.f
+	}
+	return out
 }
 
 // x264Preset is the encoder speed setting; FFHLS_X264_PRESET overrides it.
@@ -1019,17 +1128,18 @@ func fixPlaylist(data []byte) []byte {
 // ---------------------------------------------------------------- probing
 
 type mediaInfo struct {
-	video     string
-	videoProf string // e.g. "High 10", "Main 10"; empty if unknown
-	pixFmt    string // e.g. "yuv420p", "yuv420p10le"; empty if unknown
-	width     int    // 0 if unknown
-	height    int
-	fps       float64 // 0 if unknown
-	audios    []string
-	audioMeta []audioMeta // same order as audios
-	subs      []subMeta   // every subtitle stream, in file order
-	duration  float64     // seconds, 0 if unknown
-	bitrate   int         // kb/s of the whole file, 0 if unknown
+	video      string
+	videoProf  string // e.g. "High 10", "Main 10"; empty if unknown
+	pixFmt     string // e.g. "yuv420p", "yuv420p10le"; empty if unknown
+	width      int    // 0 if unknown
+	height     int
+	fps        float64 // 0 if unknown
+	interlaced bool    // fields are stored interlaced (DVD, old TV recordings)
+	audios     []string
+	audioMeta  []audioMeta // same order as audios
+	subs       []subMeta   // every subtitle stream, in file order
+	duration   float64     // seconds, 0 if unknown
+	bitrate    int         // kb/s of the whole file, 0 if unknown
 }
 
 // audioMeta describes an audio track the way a player lists it.
@@ -1076,7 +1186,7 @@ var streamRe = regexp.MustCompile(`Stream #\d+:\d+[^:]*: (Video|Audio|Subtitle):
 func probe(bin, input string) mediaInfo {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-nostdin", "-i", input).CombinedOutput()
+	out, _ := exec.CommandContext(ctx, bin, append([]string{"-hide_banner", "-nostdin"}, inputArgs(input)...)...).CombinedOutput()
 	return parseProbe(string(out))
 }
 
@@ -1088,9 +1198,11 @@ var (
 	probeSizeRe    = regexp.MustCompile(`, (\d{2,5})x(\d{2,5})[ ,\[]`)
 	probeFpsRe     = regexp.MustCompile(`, (\d+(?:\.\d+)?) fps`)
 	probeBitrateRe = regexp.MustCompile(`bitrate: (\d+) kb/s`)
-	probeLangRe    = regexp.MustCompile(`Stream #\d+:\d+\((\w+)\)`)
-	probeLayoutRe  = regexp.MustCompile(`Audio: [^,]+, \d+ Hz, ([^,]+)`)
-	probeTitleRe   = regexp.MustCompile(`^\s+title\s*:\s*(.+?)\s*$`)
+	// ffmpeg prints the field order in the pixel format brackets: "yuv420p(tv, top first)"
+	probeInterlacedRe = regexp.MustCompile(`\((?:[^)]*, )?(?:top|bottom) first\)`)
+	probeLangRe       = regexp.MustCompile(`Stream #\d+:\d+\((\w+)\)`)
+	probeLayoutRe     = regexp.MustCompile(`Audio: [^,]+, \d+ Hz, ([^,]+)`)
+	probeTitleRe      = regexp.MustCompile(`^\s+title\s*:\s*(.+?)\s*$`)
 )
 
 func parseProbe(out string) mediaInfo {
@@ -1133,6 +1245,7 @@ func parseProbe(out string) mediaInfo {
 					if v := probeFpsRe.FindStringSubmatch(line); v != nil {
 						info.fps, _ = strconv.ParseFloat(v[1], 64)
 					}
+					info.interlaced = probeInterlacedRe.MatchString(line)
 				}
 			case "Audio":
 				meta := audioMeta{codec: m[2]}

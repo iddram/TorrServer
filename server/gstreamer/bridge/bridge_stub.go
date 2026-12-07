@@ -9,15 +9,40 @@ import (
 
 	"server/ffhls"
 	"server/settings"
+	"server/torr"
+	"server/torr/state"
 )
 
 var manager *ffhls.Manager
+
+// torrentFiles lists the files of a torrent so that the parts of a DVD can be joined.
+// It returns nil when the torrent is unknown or has no metadata yet.
+func torrentFiles(hash string) []ffhls.FileInfo {
+	tor := torr.GetTorrent(hash)
+	if tor == nil {
+		return nil
+	}
+	if tor.Stat == state.TorrentInDB {
+		var err error
+		if tor, err = torr.AddTorrent(tor.TorrentSpec, tor.Title, tor.Poster, tor.Data, tor.Category); err != nil || tor == nil {
+			return nil
+		}
+	}
+	if !tor.GotInfo() {
+		return nil
+	}
+	var files []ffhls.FileInfo
+	for _, f := range tor.Status().FileStats {
+		files = append(files, ffhls.FileInfo{ID: f.Id, Path: f.Path, Size: f.Length})
+	}
+	return files
+}
 
 // SetupRoute registers the /gst/... endpoints backed by plain ffmpeg
 // (see server/ffhls) in builds that do not include GStreamer.
 func SetupRoute(route gin.IRouter) {
 	if manager == nil {
-		cfg := ffhls.Config{BaseURL: settings.LoopbackBaseURL}
+		cfg := ffhls.Config{BaseURL: settings.LoopbackBaseURL, Files: torrentFiles}
 		if settings.Args != nil && settings.Args.Path != "" {
 			cfg.ExtraDirs = []string{settings.Args.Path}
 		}

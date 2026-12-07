@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -829,4 +830,226 @@ func TestTrackLabels(t *testing.T) {
 	if !strings.Contains(ms, `NAME="Русский · AC3 2.0"`) || !strings.Contains(ms, `NAME="Русский · AC3 2.0 (2)"`) {
 		t.Errorf("equal names are not told apart:\n%s", ms)
 	}
+}
+
+func TestDvdParts(t *testing.T) {
+	files := []FileInfo{
+		{ID: 1, Path: "Disc/VIDEO_TS/VIDEO_TS.VOB"},
+		{ID: 2, Path: "Disc/VIDEO_TS/VTS_01_0.VOB"},
+		{ID: 5, Path: "Disc/VIDEO_TS/VTS_01_3.VOB"},
+		{ID: 3, Path: "Disc/VIDEO_TS/VTS_01_1.VOB"},
+		{ID: 4, Path: "Disc/VIDEO_TS/VTS_01_2.VOB"},
+		{ID: 6, Path: "Disc/VIDEO_TS/VTS_02_1.VOB"},
+		{ID: 7, Path: "Other/VIDEO_TS/vts_01_1.vob"},
+		{ID: 8, Path: "film.mkv"},
+		{ID: 9, Path: "Disc/VIDEO_TS/VTS_01_10.VOB"},
+	}
+	ids := func(p []FileInfo) []int {
+		var r []int
+		for _, f := range p {
+			r = append(r, f.ID)
+		}
+		return r
+	}
+	for _, id := range []int{3, 4, 5, 9} {
+		// any part gives the whole title set in playing order (10 comes after 3, not after 1)
+		if got := ids(dvdParts(files, id)); fmt.Sprint(got) != "[3 4 5 9]" {
+			t.Errorf("parts for %d: %v", id, got)
+		}
+	}
+	if got := ids(dvdParts(files, 7)); fmt.Sprint(got) != "[7]" {
+		t.Errorf("same name in another folder: %v", got)
+	}
+	for _, id := range []int{1, 2, 8, 99} {
+		if got := dvdParts(files, id); got != nil {
+			t.Errorf("file %d is not a DVD part, got %v", id, got)
+		}
+	}
+	if got := ids(dvdParts([]FileInfo{{ID: 1, Path: `D\VIDEO_TS\VTS_01_1.VOB`}, {ID: 2, Path: `D\VIDEO_TS\VTS_01_2.VOB`}}, 2)); fmt.Sprint(got) != "[1 2]" {
+		t.Errorf("backslash paths: %v", got)
+	}
+}
+
+// A DVD film is cut into 1 GB VOB files; any of them plays the whole film.
+func TestDvdJoinsParts(t *testing.T) {
+	ffmpeg := ffmpegOrSkip(t)
+	tmp := t.TempDir()
+	whole := filepath.Join(tmp, "all.vob")
+	if b, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=720x576:rate=25,format=yuv420p",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+		"-t", "100", "-map", "0:v", "-map", "1:a", "-map", "2:a",
+		"-c:v", "mpeg2video", "-b:v", "3000k", "-maxrate", "6000k", "-bufsize", "1835k",
+		"-flags", "+ildct+ilme", "-top", "1", "-aspect", "16:9", "-g", "12",
+		"-c:a", "ac3", "-b:a", "192k", "-ac", "2", "-f", "dvd", whole).CombinedOutput(); err != nil {
+		t.Fatalf("sample: %v\n%s", err, b)
+	}
+	if !probeFile(t, ffmpeg, whole).interlaced {
+		t.Fatal("the test film must be interlaced")
+	}
+	data, err := os.ReadFile(whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// cut at sector (2048 byte) boundaries like a DVD does at VOBU boundaries
+	n := len(data) / 2048
+	cuts := []int{0, n / 3 * 2048, 2 * n / 3 * 2048, len(data)}
+	paths := map[int]string{}
+	var files []FileInfo
+	add := func(id int, name string, b []byte) {
+		p := filepath.Join(tmp, fmt.Sprintf("f%d.vob", id))
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths[id] = p
+		files = append(files, FileInfo{ID: id, Path: name, Size: int64(len(b))})
+	}
+	add(1, "Disc/VIDEO_TS/VIDEO_TS.VOB", []byte("menu"))
+	add(2, "Disc/VIDEO_TS/VTS_01_0.VOB", []byte("menu"))
+	for i := 0; i < 3; i++ {
+		add(3+i, fmt.Sprintf("Disc/VIDEO_TS/VTS_01_%d.VOB", i+1), data[cuts[i]:cuts[i+1]])
+	}
+	add(6, "Disc/VIDEO_TS/VTS_02_1.VOB", []byte("another title set"))
+
+	mux := http.NewServeMux()
+	var mu sync.Mutex
+	opened := map[int]int{}
+	mux.HandleFunc("/stream/", func(w http.ResponseWriter, r *http.Request) {
+		var id int
+		fmt.Sscan(r.URL.Query().Get("index"), &id)
+		p, ok := paths[id]
+		if !ok || r.URL.Query().Get("link") != testHash {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		opened[id]++
+		mu.Unlock()
+		http.ServeFile(w, r, p)
+	})
+	srv := httptest.NewServer(mux)
+	m := New(Config{
+		BaseURL:        func() string { return srv.URL },
+		Dir:            filepath.Join(tmp, "hls"),
+		SegmentSeconds: 4,
+		StartTimeout:   60 * time.Second,
+		Files:          func(string) []FileInfo { return files },
+	})
+	mux.HandleFunc("GET /gst/{hash}/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		m.Master(w, r, r.PathValue("hash"))
+	})
+	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		m.Video(w, r, r.PathValue("hash"))
+	})
+	mux.HandleFunc("GET /gst/{hash}/audio/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.Audio(w, r, r.PathValue("hash"), r.PathValue("name"))
+	})
+	mux.HandleFunc("GET /gst/{hash}/seg/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.File(w, r, r.PathValue("hash"), "seg/"+r.PathValue("name"))
+	})
+	t.Cleanup(func() { m.Stop(); srv.Close() })
+	base := srv.URL + "/gst/" + testHash + "/"
+
+	// the middle part is chosen, the film still starts from the beginning
+	code, ms := get(t, base+"master.m3u8?index=4&audio=0")
+	if code != 200 || strings.Count(string(ms), "#EXT-X-MEDIA:TYPE=AUDIO") != 2 {
+		t.Fatalf("master %d (two DVD audio tracks expected):\n%s", code, ms)
+	}
+	code, pl := get(t, base+"video.m3u8")
+	if code != 200 || !bytes.Contains(pl, []byte("#EXT-X-ENDLIST")) {
+		t.Fatalf("video playlist %d:\n%s", code, pl)
+	}
+	var names []string
+	var starts []float64
+	total := 0.0
+	for _, line := range strings.Split(string(pl), "\n") {
+		if strings.HasPrefix(line, "#EXTINF:") {
+			var d float64
+			fmt.Sscan(strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ","), &d)
+			starts = append(starts, total)
+			total += d
+		} else if strings.HasPrefix(line, "seg/") {
+			names = append(names, line)
+		}
+	}
+	if total < 97 || total > 103 {
+		t.Fatalf("playlist covers %.1fs, want the whole 100 s film (not one part):\n%s", total, pl)
+	}
+	if s := m.lookup(testHash); s == nil || s.index != 3 || !strings.HasPrefix(s.input, "concat:") || strings.Count(s.input, "|") != 2 {
+		t.Fatalf("session = %+v", s)
+	}
+
+	check := func(i int) {
+		t.Helper()
+		code, seg := get(t, base+names[i])
+		if code != 200 || len(seg) == 0 {
+			t.Fatalf("segment %d: status %d len %d", i, code, len(seg))
+		}
+		f := filepath.Join(tmp, fmt.Sprintf("d%d.ts", i))
+		_ = os.WriteFile(f, seg, 0o644)
+		info := probeFile(t, ffmpeg, f)
+		if info.video != "h264" {
+			t.Fatalf("segment %d video codec %q", i, info.video)
+		}
+		if info.interlaced {
+			t.Errorf("segment %d is still interlaced", i)
+		}
+		if info.height != 576 {
+			t.Errorf("segment %d height %d, want 576", i, info.height)
+		}
+		st := startOf(t, ffmpeg, f)
+		if st < starts[i]-0.7 || st > starts[i]+0.7 {
+			t.Fatalf("segment %d starts at %.2f, playlist says %.2f", i, st, starts[i])
+		}
+		t.Logf("segment %d ok: start %.2f (plan %.2f)", i, st, starts[i])
+	}
+	nseg := len(names)
+	check(0)
+	check(1)
+	check(nseg/3 + 1) // inside the second part
+	check(nseg - 4)   // inside the third part
+	check(nseg - 1)
+	check(2) // back to the start
+
+	// audio tracks come from the joined stream too: track 0 is 440 Hz, track 1 is 880 Hz
+	for tr, want := range []float64{440, 880} {
+		_, apl := get(t, fmt.Sprintf("%saudio/%d.m3u8", base, tr))
+		var anames []string
+		for _, line := range strings.Split(string(apl), "\n") {
+			if line != "" && !strings.HasPrefix(line, "#") {
+				anames = append(anames, line)
+			}
+		}
+		if len(anames) < nseg-2 {
+			t.Fatalf("audio %d playlist has %d segments, video %d:\n%s", tr, len(anames), nseg, apl)
+		}
+		for _, i := range []int{1, nseg / 2, nseg - 3} { // second, middle and last part
+			code, seg := get(t, base+"audio/"+anames[i])
+			if code != 200 || len(seg) == 0 {
+				t.Fatalf("audio %d segment %d: %d", tr, i, code)
+			}
+			f := filepath.Join(tmp, fmt.Sprintf("a%d_%d.ts", tr, i))
+			_ = os.WriteFile(f, seg, 0o644)
+			if got := toneOf(t, ffmpeg, f); got < want*0.9 || got > want*1.1 {
+				t.Errorf("audio %d segment %d tone %.0f Hz, want %.0f", tr, i, got, want)
+			}
+		}
+	}
+
+	// another part of the same film is the same session
+	before := m.starts
+	if code, _ := get(t, base+"master.m3u8?index=5&audio=0"); code != 200 {
+		t.Fatalf("second master %d", code)
+	}
+	if m.starts != before {
+		t.Errorf("a part of the same film restarted the session")
+	}
+	// the menu and other title sets are not joined
+	mu.Lock()
+	t.Logf("requests per file: %v", opened)
+	if opened[2] != 0 || opened[6] != 0 || opened[1] != 0 {
+		t.Errorf("menu/other title set was opened: %v", opened)
+	}
+	mu.Unlock()
 }

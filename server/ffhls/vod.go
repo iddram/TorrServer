@@ -722,7 +722,8 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 			ss = plan.segs[start].start
 			args = append(args, "-ss", fmt.Sprintf("%.3f", ss))
 		}
-		args = append(args, "-i", s.input, "-map", fmt.Sprintf("0:a:%d", st.audio),
+		args = append(args, inputArgs(s.input)...)
+		args = append(args, "-map", fmt.Sprintf("0:a:%d", st.audio),
 			"-vn", "-sn", "-dn", "-c:a", "aac", "-b:a", "192k", "-ac", "2")
 		if ss > 0 {
 			args = append(args, "-output_ts_offset", fmt.Sprintf("%.3f", ss))
@@ -753,10 +754,11 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", ss))
 	}
 	if s.separateAudio() {
-		args = append(args, "-i", s.input, "-map", "0:v:0", "-an")
+		args = append(args, inputArgs(s.input)...)
+		args = append(args, "-map", "0:v:0", "-an")
 	} else {
-		args = append(args, "-i", s.input,
-			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", s.audio))
+		args = append(args, inputArgs(s.input)...)
+		args = append(args, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", s.audio))
 	}
 
 	// cut points relative to the seek position; slightly early so that the keyframe
@@ -766,8 +768,8 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 		cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
 	}
 	if m.videoMode(s.info) == "h264" {
-		if s.vheight > 0 && (s.info.height == 0 || s.vheight < s.info.height) {
-			args = append(args, "-vf", fmt.Sprintf("scale=-2:%d", s.vheight))
+		if vf := videoFilter(s.info, s.vheight); vf != "" {
+			args = append(args, "-vf", vf)
 		}
 		args = append(args, "-c:v", "libx264", "-preset", x264Preset(), "-crf", "23", "-pix_fmt", "yuv420p", "-sc_threshold", "0")
 		if len(cuts) > 0 {
@@ -1124,7 +1126,8 @@ func (m *Manager) subWindowFile(s *session, n, w int) ([]byte, error) {
 	if start > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", start))
 	}
-	args = append(args, "-i", s.input, "-t", fmt.Sprintf("%.3f", subWindow),
+	args = append(args, inputArgs(s.input)...)
+	args = append(args, "-t", fmt.Sprintf("%.3f", subWindow),
 		"-map", fmt.Sprintf("0:s:%d", n), "-vn", "-an", "-dn", "-c:s", "webvtt", "-f", "webvtt", "pipe:1")
 	cmd := exec.CommandContext(ctx, bin, args...)
 	var out, stderr bytes.Buffer
