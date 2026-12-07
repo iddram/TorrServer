@@ -57,6 +57,8 @@
 - Звуковые дорожки: если в файле больше одной дорожки (в режиме с перемоткой), плейлист объявляет их все
   (язык, название, кодек), и плеер Lampa показывает список и переключает озвучку прямо во время просмотра.
   Нарезается одна выбранная дорожка (AAC, стерео). Файлы с одной дорожкой работают как раньше.
+  Подпись дорожки: язык по-русски, затем название из файла и число каналов (например «Русский · DUB (iTunes) · 5.1»);
+  если в названии только технические данные («AC3 2.0 @ 192 kbps»), показывается кодек и каналы («Украинский · AC3 2.0»).
 - Диагностика: `/gst/status` показывает сессии, план сегментов, текущую высоту картинки, время запуска
   (`startup`), вывод ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
@@ -103,7 +105,9 @@ AC3 audio in MKV, old xvid/divx video in AVI.
   subtitle files from the torrent are fetched by Lampa itself from TorrServer (`/subs/...`).
 - Audio tracks: a file with several audio tracks (in seekable mode) is announced as a multi-audio HLS playlist
   (language, title, codec), so Lampa's player lists the tracks and switches between them during playback. Only the
-  selected track is cut (AAC stereo). Single-track files work as before.
+  selected track is cut (AAC stereo). Single-track files work as before. A track is labelled with its language
+  (in Russian), the title from the file and the channels ("Русский · DUB (iTunes) · 5.1"); titles that only repeat
+  technical data ("AC3 2.0 @ 192 kbps") are replaced by codec and channels.
 - Diagnostics: `/gst/status` shows sessions, the segment plan, the current picture height, startup timings
   (`startup`), ffmpeg output and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;

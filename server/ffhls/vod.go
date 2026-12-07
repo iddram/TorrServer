@@ -458,16 +458,78 @@ func fetchMkvIndex(ctx context.Context, url string) (*mkvIndex, error) {
 
 var attrBad = strings.NewReplacer("\"", "'", "\n", " ", "\r", " ")
 
-// audioLabel is the name a player shows for an audio track.
+// langNames are the names shown for the language codes files usually carry (ISO 639-2 and 639-1).
+var langNames = map[string]string{
+	"rus": "Русский", "ru": "Русский", "ukr": "Украинский", "uk": "Украинский", "bel": "Белорусский", "be": "Белорусский",
+	"eng": "Английский", "en": "Английский", "jpn": "Японский", "ja": "Японский", "kor": "Корейский", "ko": "Корейский",
+	"chi": "Китайский", "zho": "Китайский", "zh": "Китайский", "deu": "Немецкий", "ger": "Немецкий", "de": "Немецкий",
+	"fra": "Французский", "fre": "Французский", "fr": "Французский", "spa": "Испанский", "es": "Испанский",
+	"ita": "Итальянский", "it": "Итальянский", "por": "Португальский", "pt": "Португальский", "pol": "Польский", "pl": "Польский",
+	"cze": "Чешский", "ces": "Чешский", "cs": "Чешский", "tur": "Турецкий", "tr": "Турецкий", "ara": "Арабский", "ar": "Арабский",
+	"hin": "Хинди", "hi": "Хинди", "heb": "Иврит", "he": "Иврит", "swe": "Шведский", "sv": "Шведский", "nld": "Нидерландский",
+	"dut": "Нидерландский", "nl": "Нидерландский", "fin": "Финский", "fi": "Финский", "hun": "Венгерский", "hu": "Венгерский",
+	"lav": "Латышский", "lit": "Литовский", "est": "Эстонский", "kat": "Грузинский", "geo": "Грузинский", "ka": "Грузинский",
+}
+
+// langName returns a readable language name; unknown codes come back in capitals.
+func langName(code string) string {
+	code = strings.ToLower(strings.TrimSpace(code))
+	if n, ok := langNames[code]; ok {
+		return n
+	}
+	return strings.ToUpper(code)
+}
+
+// techTitleRe removes what an audio title says about the stream itself: codec, channels,
+// bitrate, sample rate.
+var techTitleRe = regexp.MustCompile(`(?i)e-?ac-?3|ac-?3|dts-?hd(\s*ma)?|dts|truehd|aac|mp3|flac|opus|dolby|digital|atmos|mono|stereo|surround|\d+(\.\d+)?\s*k?hz|[@~]?\s*\d+\s*k(b|bit)?(/?s|ps)?|\d+(\.\d+|\+\d+)|[\s,;:/()\[\]|@-]+`)
+
+// channelsName turns an ffmpeg channel layout into 1.0, 2.0, 5.1 and so on.
+func channelsName(layout string) string {
+	l := strings.ToLower(strings.TrimSpace(layout))
+	switch {
+	case l == "mono":
+		return "1.0"
+	case l == "stereo":
+		return "2.0"
+	}
+	if i := strings.IndexByte(l, '('); i > 0 {
+		l = l[:i]
+	}
+	if regexp.MustCompile(`^\d+\.\d+$`).MatchString(l) {
+		return l
+	}
+	return ""
+}
+
+// audioLabel is the name a player shows for an audio track: the language, then what the
+// file says about the track, then the channels. A title that only repeats technical data
+// (codec, bitrate) is replaced by the codec name.
 func audioLabel(a audioMeta, n int) string {
-	name := strings.TrimSpace(a.title)
-	if name == "" {
-		name = strings.TrimSpace(strings.ToUpper(a.lang) + " " + a.codec + " " + a.layout)
+	var parts []string
+	if a.lang != "" {
+		parts = append(parts, langName(a.lang))
 	}
-	if name == "" {
-		name = fmt.Sprintf("Audio %d", n+1)
+	title := strings.TrimSpace(a.title)
+	ch := channelsName(a.layout)
+	if title != "" && strings.TrimSpace(techTitleRe.ReplaceAllString(title, "")) != "" {
+		parts = append(parts, title)
+		if ch != "" && !strings.Contains(title, ch) {
+			parts = append(parts, ch)
+		}
+	} else {
+		tech := strings.ToUpper(a.codec)
+		if ch != "" {
+			tech = strings.TrimSpace(tech + " " + ch)
+		}
+		if tech != "" {
+			parts = append(parts, tech)
+		}
 	}
-	return attrBad.Replace(name)
+	if len(parts) == 0 {
+		return fmt.Sprintf("Audio %d", n+1)
+	}
+	return attrBad.Replace(strings.Join(parts, " · "))
 }
 
 var langTagRe = regexp.MustCompile(`^[A-Za-z]{2,3}$`)
@@ -476,7 +538,7 @@ var langTagRe = regexp.MustCompile(`^[A-Za-z]{2,3}$`)
 func subLabel(sm subMeta, n int) string {
 	var parts []string
 	if sm.lang != "" {
-		parts = append(parts, strings.ToUpper(sm.lang))
+		parts = append(parts, langName(sm.lang))
 	}
 	if t := strings.TrimSpace(sm.title); t != "" {
 		parts = append(parts, t)
@@ -500,6 +562,14 @@ func (s *session) multivariant() []byte {
 	var b strings.Builder
 	b.WriteString("#EXTM3U\n#EXT-X-VERSION:4\n")
 	attrs := ""
+	seen := map[string]int{}
+	unique := func(name string) string { // players tell tracks apart by name
+		seen[name]++
+		if seen[name] > 1 {
+			return fmt.Sprintf("%s (%d)", name, seen[name])
+		}
+		return name
+	}
 	if s.separateAudio() {
 		defTrack := s.audio
 		if defTrack >= len(s.info.audios) {
@@ -519,7 +589,7 @@ func (s *session) multivariant() []byte {
 				lang = fmt.Sprintf(",LANGUAGE=\"%s\"", strings.ToLower(meta.lang))
 			}
 			fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"%s\"%s,DEFAULT=%s,AUTOSELECT=YES,URI=\"audio/%d.m3u8\"\n",
-				audioLabel(meta, i), lang, def, i)
+				unique(audioLabel(meta, i)), lang, def, i)
 		}
 		attrs += ",AUDIO=\"aud\""
 	}
@@ -531,7 +601,7 @@ func (s *session) multivariant() []byte {
 				lang = fmt.Sprintf(",LANGUAGE=\"%s\"", strings.ToLower(sm.lang))
 			}
 			fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"%s\"%s,DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI=\"subs/%d.m3u8\"\n",
-				subLabel(sm, n), lang, n)
+				unique(subLabel(sm, n)), lang, n)
 		}
 		attrs += ",SUBTITLES=\"subs\""
 	}

@@ -500,8 +500,8 @@ func TestAudioTracksSwitching(t *testing.T) {
 	if strings.Count(ms, "#EXT-X-MEDIA:TYPE=AUDIO") != 3 || !strings.Contains(ms, "video.m3u8") {
 		t.Fatalf("not a multivariant playlist:\n%s", ms)
 	}
-	if !strings.Contains(ms, `NAME="Первый перевод"`) || !strings.Contains(ms, `NAME="Second 'dub'"`) ||
-		!strings.Contains(ms, `LANGUAGE="rus"`) || !strings.Contains(ms, `NAME="UKR ac3 mono"`) {
+	if !strings.Contains(ms, `NAME="Русский · Первый перевод · 1.0"`) || !strings.Contains(ms, `NAME="Английский · Second 'dub' · 1.0"`) ||
+		!strings.Contains(ms, `LANGUAGE="rus"`) || !strings.Contains(ms, `NAME="Украинский · AC3 1.0"`) {
 		t.Fatalf("track names are wrong:\n%s", ms)
 	}
 	// the track asked for in the URL is the default one
@@ -646,7 +646,7 @@ func TestSubtitlesRenditions(t *testing.T) {
 	}
 	ms := string(master)
 	if strings.Count(ms, "TYPE=SUBTITLES") != 2 || !strings.Contains(ms, `SUBTITLES="subs"`) ||
-		!strings.Contains(ms, `NAME="RUS · Полные"`) || !strings.Contains(ms, `NAME="ENG"`) || strings.Contains(ms, "TYPE=AUDIO") {
+		!strings.Contains(ms, `NAME="Русский · Полные"`) || !strings.Contains(ms, `NAME="Английский"`) || strings.Contains(ms, "TYPE=AUDIO") {
 		t.Fatalf("unexpected master:\n%s", ms)
 	}
 	code, vid := get(t, base+"video.m3u8")
@@ -801,4 +801,32 @@ func TestScalesDownWhenTooSlow(t *testing.T) {
 		}
 	}
 	t.Fatal("never scaled down")
+}
+
+func TestTrackLabels(t *testing.T) {
+	cases := []struct {
+		meta audioMeta
+		want string
+	}{
+		{audioMeta{lang: "rus", codec: "ac3", layout: "stereo"}, "Русский · AC3 2.0"},
+		{audioMeta{lang: "ukr", codec: "ac3", layout: "stereo", title: "AC3 2.0 @ 192 kbps 1+1"}, "Украинский · AC3 2.0"},
+		{audioMeta{lang: "eng", codec: "ac3", layout: "5.1(side)", title: "AC3 5.1 @ 640 kbps"}, "Английский · AC3 5.1"},
+		{audioMeta{lang: "rus", codec: "eac3", layout: "5.1(side)", title: "DUB (iTunes)"}, "Русский · DUB (iTunes) · 5.1"},
+		{audioMeta{lang: "eng", codec: "aac", layout: "stereo", title: "Forced"}, "Английский · Forced · 2.0"},
+		{audioMeta{lang: "rus", codec: "dts", layout: "5.1(side)", title: "Дубляж 5.1"}, "Русский · Дубляж 5.1"},
+		{audioMeta{codec: "aac", layout: "stereo"}, "AAC 2.0"},
+		{audioMeta{}, "Audio 3"},
+	}
+	for _, c := range cases {
+		if got := audioLabel(c.meta, 2); got != c.want {
+			t.Errorf("%+v: got %q, want %q", c.meta, got, c.want)
+		}
+	}
+	// players tell tracks apart by name: equal names get a number
+	s := &session{plan: &vodPlan{}, info: mediaInfo{audios: []string{"ac3", "ac3"},
+		audioMeta: []audioMeta{{lang: "rus", codec: "ac3", layout: "stereo"}, {lang: "rus", codec: "ac3", layout: "stereo"}}}}
+	ms := string(s.multivariant())
+	if !strings.Contains(ms, `NAME="Русский · AC3 2.0"`) || !strings.Contains(ms, `NAME="Русский · AC3 2.0 (2)"`) {
+		t.Errorf("equal names are not told apart:\n%s", ms)
+	}
 }
