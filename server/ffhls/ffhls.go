@@ -94,6 +94,7 @@ type Manager struct {
 	reqMu    sync.Mutex
 	reqLog   []string
 	starts   int
+	ffVer    sync.Map // ffmpeg binary path -> major version
 	dlMu     sync.Mutex
 	dlState  string // "", "downloading", "failed: ..."
 	startMu  sync.Mutex
@@ -300,6 +301,47 @@ func (m *Manager) FindFFmpeg() string {
 	return ""
 }
 
+// ffmpegMajor returns the major version of an ffmpeg binary (0 when unknown or a git build,
+// which is newer than any release); the answer is cached per binary.
+func (m *Manager) ffmpegMajor(bin string) int {
+	if v, ok := m.ffVer.Load(bin); ok {
+		return v.(int)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-version").CombinedOutput()
+	major := parseFFmpegMajor(string(out))
+	m.ffVer.Store(bin, major)
+	return major
+}
+
+var ffVersionRe = regexp.MustCompile(`(?m)^ffmpeg version n?(\d+)\.\d+`)
+
+// parseFFmpegMajor reads "ffmpeg version 4.4.1-static ..." or "ffmpeg version n6.1".
+func parseFFmpegMajor(out string) int {
+	if m := ffVersionRe.FindStringSubmatch(out); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
+}
+
+// segmentTimesBase is what has to be added to the cut times given to ffmpeg's segment muxer
+// when the job starts at ss seconds (-ss with -output_ts_offset). Since ffmpeg 6.0 the times
+// are measured from the first packet; older versions compare them with the absolute output
+// timestamps, which carry the offset.
+func (m *Manager) segmentTimesBase(ss float64) float64 {
+	if ss == 0 {
+		return 0
+	}
+	if bin := m.FindFFmpeg(); bin != "" {
+		if v := m.ffmpegMajor(bin); v > 0 && v < 6 {
+			return ss
+		}
+	}
+	return 0
+}
+
 func ffmpegNames() []string {
 	if runtime.GOOS == "windows" {
 		return []string{"ffmpeg.exe"}
@@ -331,6 +373,12 @@ func defaultDownloadURL() string {
 		return ""
 	}
 	const base = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v4.4.1/ffmpeg-4.4.1-"
+	if runtime.GOOS == "windows" {
+		if runtime.GOARCH == "amd64" {
+			return base + "win-64.zip"
+		}
+		return "" // no static build for other Windows CPUs: put ffmpeg.exe next to the server
+	}
 	switch runtime.GOARCH {
 	case "arm64":
 		return base + "linux-arm-64.zip"

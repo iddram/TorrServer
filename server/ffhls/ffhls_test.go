@@ -91,6 +91,7 @@ func fakeServer(t *testing.T, sample string) (*httptest.Server, *Manager) {
 	var m *Manager
 	srv := httptest.NewServer(mux)
 	m = New(Config{
+		FFmpeg:         os.Getenv("FFHLS_TEST_FFMPEG"), // e.g. to run the suite against another ffmpeg build
 		BaseURL:        func() string { return srv.URL },
 		Dir:            filepath.Join(t.TempDir(), "hls"),
 		SegmentSeconds: 4,
@@ -930,6 +931,7 @@ func TestDvdJoinsParts(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	m := New(Config{
+		FFmpeg:         os.Getenv("FFHLS_TEST_FFMPEG"),
 		BaseURL:        func() string { return srv.URL },
 		Dir:            filepath.Join(tmp, "hls"),
 		SegmentSeconds: 4,
@@ -1052,4 +1054,20 @@ func TestDvdJoinsParts(t *testing.T) {
 		t.Errorf("menu/other title set was opened: %v", opened)
 	}
 	mu.Unlock()
+}
+
+func TestParseFFmpegMajor(t *testing.T) {
+	cases := map[string]int{
+		"ffmpeg version 4.4.1-static https://johnvansickle.com/ffmpeg/  Copyright (c) 2000-2021": 4,
+		"ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers":            6,
+		"ffmpeg version n7.1-30-gabc-20241120 Copyright":                                         7,
+		"ffmpeg version N-118000-gdeadbeef-20241120 Copyright":                                   0, // git build: newer than any release
+		"ffmpeg version 7.0.2-essentials_build-www.gyan.dev Copyright":                           7,
+		"": 0,
+	}
+	for in, want := range cases {
+		if got := parseFFmpegMajor(in); got != want {
+			t.Errorf("%q: got %d, want %d", in, got, want)
+		}
+	}
 }

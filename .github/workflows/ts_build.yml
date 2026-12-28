@@ -11,6 +11,7 @@ on:
         options:
           - all
           - android
+          - windows
           - linux
           - appimage
           - ios
@@ -140,6 +141,49 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: binaries-android
+          path: ${{ github.workspace }}/dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows binaries
+    if: inputs.target == 'all' || inputs.target == 'windows'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.25"
+          cache: true
+
+      - name: Set version
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
+          else
+            VER="$(sed -n 's/.*var Version = "\([^"]*\)".*/\1/p' server/version/version.go | head -1)"
+            echo "VERSION=${VER}.${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Web
+        env:
+          REACT_APP_TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: go run gen_web.go
+
+      - name: Build Windows
+        run: |
+          LDFLAGS="-s -w -checklinkname=0 -X server/version.Version=${{ env.VERSION }}"
+          mkdir -p "${{ github.workspace }}/dist"
+          cd server
+          export CGO_ENABLED=0
+          GOOS=windows GOARCH=amd64 go build -ldflags="$LDFLAGS" -tags=nosqlite -trimpath -o "${{ github.workspace }}/dist/TorrServer-windows-amd64.exe" ./cmd
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-windows
           path: ${{ github.workspace }}/dist/*
           if-no-files-found: error
 

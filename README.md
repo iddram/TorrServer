@@ -65,6 +65,10 @@
   чересстрочная развёртка убирается (`yadif`), форма пикселя сохраняется (анаморфные 16:9 показываются верно).
   Язык дорожек в VOB не хранится (он в `.IFO`), поэтому дорожки подписаны кодеком и каналами; картиночные
   субтитры DVD не поддерживаются.
+- Windows: цель `windows` в Actions собирает `TorrServer-windows-amd64.exe`. При первом запуске сервер сам скачивает
+  `ffmpeg.exe` (рядом с собой) или берёт его из PATH / из папки с сервером. При первом запуске Windows спросит про
+  доступ к сети: нужно разрешить для частной сети, иначе другие устройства не достучатся. Пауза ffmpeg и замер
+  нагрузки работают через `NtSuspendProcess` и `GetProcessTimes`.
 - Диагностика: `/gst/status` показывает сессии, план сегментов, текущую высоту картинки, время запуска
   (`startup`), вывод ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
@@ -120,6 +124,12 @@ AC3 audio in MKV, old xvid/divx video in AVI.
   H.264, interlacing is removed (`yadif`) and the pixel aspect ratio is kept (anamorphic 16:9 looks right). A VOB
   does not store the track language (it is in the `.IFO`), so tracks are labelled with codec and channels; DVD
   bitmap subtitles are not supported.
+- Windows: the `windows` target in Actions builds `TorrServer-windows-amd64.exe`. On first start the server downloads
+  `ffmpeg.exe` next to itself, or uses one from PATH / the server's folder. Windows asks about network access on the
+  first run: allow it for private networks, otherwise other devices cannot reach the server. Pausing ffmpeg and
+  measuring its CPU use go through `NtSuspendProcess` and `GetProcessTimes`.
+- Cut times: ffmpeg older than 6.0 compares the segment muxer's times with absolute timestamps, newer versions with the
+  first packet; the server checks the version of the ffmpeg it runs and adapts.
 - Diagnostics: `/gst/status` shows sessions, the segment plan, the current picture height, startup timings
   (`startup`), ffmpeg output and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;

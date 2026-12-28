@@ -729,8 +729,9 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 			args = append(args, "-output_ts_offset", fmt.Sprintf("%.3f", ss))
 		}
 		var cuts []string
+		base := m.segmentTimesBase(ss)
 		for i := start + 1; i < len(plan.segs); i++ {
-			cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss))
+			cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss+base))
 		}
 		args = append(args, "-f", "segment", "-segment_format", "mpegts",
 			"-segment_start_number", strconv.Itoa(start), "-reset_timestamps", "0",
@@ -763,9 +764,11 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 
 	// cut points relative to the seek position; slightly early so that the keyframe
 	// that starts a planned segment is the one that triggers the cut
-	var cuts []string
+	var cuts, segCuts []string
+	base := m.segmentTimesBase(ss)
 	for i := start + 1; i < len(plan.segs); i++ {
 		cuts = append(cuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05))
+		segCuts = append(segCuts, fmt.Sprintf("%.3f", plan.segs[i].start-ss-0.05+base))
 	}
 	if m.videoMode(s.info) == "h264" {
 		if vf := videoFilter(s.info, s.vheight); vf != "" {
@@ -792,8 +795,8 @@ func (m *Manager) jobArgs(s *session, st *vstream, start int) []string {
 	args = append(args, "-f", "segment", "-segment_format", "mpegts",
 		"-segment_start_number", strconv.Itoa(start), "-reset_timestamps", "0",
 		"-muxdelay", "0", "-muxpreload", "0")
-	if len(cuts) > 0 {
-		args = append(args, "-segment_times", strings.Join(cuts, ","))
+	if len(segCuts) > 0 {
+		args = append(args, "-segment_times", strings.Join(segCuts, ","))
 	}
 	args = append(args, st.dir+"/%05d.ts")
 	return args
