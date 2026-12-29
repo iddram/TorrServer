@@ -3,8 +3,6 @@
 package bridge
 
 import (
-	"net/http"
-
 	"github.com/gin-gonic/gin"
 
 	"server/ffhls"
