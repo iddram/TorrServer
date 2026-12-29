@@ -99,11 +99,8 @@ func fakeServer(t *testing.T, sample string) (*httptest.Server, *Manager) {
 	})
 	mux.HandleFunc("GET /gst/echo", m.Echo)
 	mux.HandleFunc("GET /gst/remove", m.RemoveHandler)
-	mux.HandleFunc("GET /gst/{hash}/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
-		m.Master(w, r, r.PathValue("hash"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/seg/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		m.File(w, r, r.PathValue("hash"), "seg/"+r.PathValue("name"))
+	mux.HandleFunc("GET /gst/{hash}/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.Serve(w, r, r.PathValue("hash"), r.PathValue("name"))
 	})
 	t.Cleanup(func() { m.Stop(); srv.Close() })
 	return srv, m
@@ -194,7 +191,7 @@ func runCase(t *testing.T, name string, sampleArgs []string, wantVideo, wantAudi
 	if code, _ := get(t, srv.URL+"/gst/remove?hash="+testHash); code != 200 {
 		t.Errorf("remove status %d", code)
 	}
-	if code, _ := get(t, base+"seg/00000.ts"); code != 404 {
+	if code, _ := get(t, base+"f1/seg/00000.ts"); code != 404 {
 		t.Errorf("after remove segment status = %d, want 404", code)
 	}
 	_ = m
@@ -247,14 +244,16 @@ func TestRejectsBadHashAndTraversal(t *testing.T) {
 	m := New(Config{BaseURL: func() string { return "http://x" }, FFmpeg: "/bin/true"})
 	defer m.Stop()
 	rec := httptest.NewRecorder()
-	m.Master(rec, httptest.NewRequest("GET", "/gst/..%2f..%2fetc/master.m3u8", nil), "../../etc")
+	m.Serve(rec, httptest.NewRequest("GET", "/gst/..%2f..%2fetc/master.m3u8", nil), "../../etc", "master.m3u8")
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("bad hash status = %d", rec.Code)
 	}
-	rec = httptest.NewRecorder()
-	m.File(rec, httptest.NewRequest("GET", "/x", nil), testHash, "../../etc/passwd")
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("traversal status = %d", rec.Code)
+	for _, name := range []string{"../../etc/passwd", "f1/../../etc/passwd", "f1/seg/../../etc/passwd"} {
+		rec = httptest.NewRecorder()
+		m.Serve(rec, httptest.NewRequest("GET", "/x", nil), testHash, name)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: status = %d", name, rec.Code)
+		}
 	}
 }
 
@@ -368,7 +367,7 @@ func seekCase(t *testing.T, ext string, video []string) {
 			var d float64
 			fmt.Sscan(strings.TrimSuffix(strings.TrimPrefix(line, "#EXTINF:"), ","), &d)
 			total += d
-		} else if strings.HasPrefix(line, "seg/") {
+		} else if strings.HasPrefix(line, "f1/seg/") {
 			names = append(names, line)
 		}
 	}
@@ -439,7 +438,7 @@ func seekCase(t *testing.T, ext string, video []string) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	if code, _ := get(t, base+"seg/99999.ts"); code != 404 {
+	if code, _ := get(t, base+"f1/seg/99999.ts"); code != 404 {
 		t.Errorf("out of range segment = %d, want 404", code)
 	}
 	_ = m
@@ -484,14 +483,7 @@ func TestAudioTracksSwitching(t *testing.T) {
 		sample).CombinedOutput(); err != nil {
 		t.Fatalf("sample: %v\n%s", err, b)
 	}
-	srv, m := fakeServer(t, sample)
-	mux := srv.Config.Handler.(*http.ServeMux)
-	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
-		m.Video(w, r, r.PathValue("hash"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/audio/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		m.Audio(w, r, r.PathValue("hash"), r.PathValue("name"))
-	})
+	srv, _ := fakeServer(t, sample)
 	base := srv.URL + "/gst/" + testHash + "/"
 
 	code, master := get(t, base+"master.m3u8?index=1&audio=1")
@@ -514,11 +506,11 @@ func TestAudioTracksSwitching(t *testing.T) {
 	}
 
 	// video rendition carries no audio
-	_, vpl := get(t, base+"video.m3u8")
+	_, vpl := get(t, base+"f1/video.m3u8")
 	if !bytes.Contains(vpl, []byte("seg/00000.ts")) || !bytes.Contains(vpl, []byte("#EXT-X-ENDLIST")) {
 		t.Fatalf("video playlist:\n%s", vpl)
 	}
-	code, vseg := get(t, base+"seg/00001.ts")
+	code, vseg := get(t, base+"f1/seg/00001.ts")
 	if code != 200 {
 		t.Fatalf("video segment %d", code)
 	}
@@ -529,7 +521,7 @@ func TestAudioTracksSwitching(t *testing.T) {
 	}
 
 	// audio playlists and segments: each track has its own tone
-	_, apl := get(t, base+"audio/2.m3u8")
+	_, apl := get(t, base+"f1/audio/2.m3u8")
 	if !bytes.Contains(apl, []byte("\n2/00000.ts")) || !bytes.Contains(apl, []byte("#EXT-X-ENDLIST")) {
 		t.Fatalf("audio playlist:\n%s", apl)
 	}
@@ -542,7 +534,7 @@ func TestAudioTracksSwitching(t *testing.T) {
 	}
 	check := func(track, i int, wantHz float64) {
 		t.Helper()
-		code, seg := get(t, fmt.Sprintf("%saudio/%d/%05d.ts", base, track, i))
+		code, seg := get(t, fmt.Sprintf("%sf1/audio/%d/%05d.ts", base, track, i))
 		if code != 200 || len(seg) == 0 {
 			t.Fatalf("audio %d seg %d: status %d len %d", track, i, code, len(seg))
 		}
@@ -570,10 +562,10 @@ func TestAudioTracksSwitching(t *testing.T) {
 	check(1, 19, freq[1])
 
 	// the video keeps working after all the switching
-	if code, _ := get(t, base+"seg/00005.ts"); code != 200 {
+	if code, _ := get(t, base+"f1/seg/00005.ts"); code != 200 {
 		t.Fatalf("video segment after switching: %d", code)
 	}
-	if code, _ := get(t, base+"audio/7/00000.ts"); code != 404 {
+	if code, _ := get(t, base+"f1/audio/7/00000.ts"); code != 404 {
 		t.Fatalf("unknown audio track = %d, want 404", code)
 	}
 }
@@ -632,14 +624,7 @@ func TestSubtitlesRenditions(t *testing.T) {
 		sample).CombinedOutput(); err != nil {
 		t.Fatalf("sample: %v\n%s", err, b)
 	}
-	srv, m := fakeServer(t, sample)
-	mux := srv.Config.Handler.(*http.ServeMux)
-	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
-		m.Video(w, r, r.PathValue("hash"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/subs/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		m.Sub(w, r, r.PathValue("hash"), r.PathValue("name"))
-	})
+	srv, _ := fakeServer(t, sample)
 	base := srv.URL + "/gst/" + testHash + "/"
 
 	code, master := get(t, base+"master.m3u8?index=1&audio=0")
@@ -651,11 +636,11 @@ func TestSubtitlesRenditions(t *testing.T) {
 		!strings.Contains(ms, `NAME="Русский · Полные"`) || !strings.Contains(ms, `NAME="Английский"`) || strings.Contains(ms, "TYPE=AUDIO") {
 		t.Fatalf("unexpected master:\n%s", ms)
 	}
-	code, vid := get(t, base+"video.m3u8")
+	code, vid := get(t, base+"f1/video.m3u8")
 	if code != 200 || !bytes.Contains(vid, []byte("seg/")) {
 		t.Fatalf("video playlist %d", code)
 	}
-	code, pl := get(t, base+"subs/1.m3u8")
+	code, pl := get(t, base+"f1/subs/1.m3u8")
 	if code != 200 || strings.Count(string(pl), "#EXTINF") != 3 || !strings.Contains(string(pl), "ENDLIST") {
 		t.Fatalf("subs playlist %d:\n%s", code, pl)
 	}
@@ -666,7 +651,7 @@ func TestSubtitlesRenditions(t *testing.T) {
 		win  int
 		want string
 	}{{0, "Privet 0"}, {1, "Privet 12"}, {2, "Privet 24"}} {
-		code, vtt := get(t, fmt.Sprintf("%ssubs/1/%d.vtt", base, c.win))
+		code, vtt := get(t, fmt.Sprintf("%sf1/subs/1/%d.vtt", base, c.win))
 		if code != 200 || !strings.HasPrefix(string(vtt), "WEBVTT") {
 			t.Fatalf("window %d: %d %q", c.win, code, vtt)
 		}
@@ -676,11 +661,11 @@ func TestSubtitlesRenditions(t *testing.T) {
 		t.Logf("window %d:\n%s", c.win, tailOf(string(vtt), 200))
 	}
 	// cue 12 is at 121 s: its time must be absolute, not relative to the window
-	_, w1 := get(t, base+"subs/1/1.vtt")
+	_, w1 := get(t, base+"f1/subs/1/1.vtt")
 	if !strings.Contains(string(w1), "00:02:01.00") {
 		t.Fatalf("window 1 times are not absolute:\n%s", w1)
 	}
-	if code, _ := get(t, base+"subs/5.m3u8"); code != 404 {
+	if code, _ := get(t, base+"f1/subs/5.m3u8"); code != 404 {
 		t.Errorf("bad track = %d", code)
 	}
 }
@@ -770,11 +755,11 @@ func TestScalesDownWhenTooSlow(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("master %d: %s", code, pl)
 	}
-	if s := m.lookup(testHash); s == nil || s.vheight != 720 {
+	if s := m.lookup(testHash, 1); s == nil || s.vheight != 720 {
 		t.Fatalf("a 1080p source must start at 720p, got %+v", s)
 	}
 	heightOf := func(i int) int {
-		code, seg := get(t, fmt.Sprintf("%sseg/%05d.ts", base, i))
+		code, seg := get(t, fmt.Sprintf("%sf1/seg/%05d.ts", base, i))
 		if code != 200 {
 			t.Fatalf("segment %d: %d", i, code)
 		}
@@ -789,7 +774,7 @@ func TestScalesDownWhenTooSlow(t *testing.T) {
 	deadline := time.Now().Add(150 * time.Second)
 	for i := 1; time.Now().Before(deadline); i++ {
 		heightOf(i)
-		if s := m.lookup(testHash); s != nil {
+		if s := m.lookup(testHash, 1); s != nil {
 			s.jobMu.Lock()
 			h := s.vheight
 			s.jobMu.Unlock()
@@ -938,17 +923,8 @@ func TestDvdJoinsParts(t *testing.T) {
 		StartTimeout:   60 * time.Second,
 		Files:          func(string) []FileInfo { return files },
 	})
-	mux.HandleFunc("GET /gst/{hash}/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
-		m.Master(w, r, r.PathValue("hash"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/video.m3u8", func(w http.ResponseWriter, r *http.Request) {
-		m.Video(w, r, r.PathValue("hash"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/audio/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		m.Audio(w, r, r.PathValue("hash"), r.PathValue("name"))
-	})
-	mux.HandleFunc("GET /gst/{hash}/seg/{name...}", func(w http.ResponseWriter, r *http.Request) {
-		m.File(w, r, r.PathValue("hash"), "seg/"+r.PathValue("name"))
+	mux.HandleFunc("GET /gst/{hash}/{name...}", func(w http.ResponseWriter, r *http.Request) {
+		m.Serve(w, r, r.PathValue("hash"), r.PathValue("name"))
 	})
 	t.Cleanup(func() { m.Stop(); srv.Close() })
 	base := srv.URL + "/gst/" + testHash + "/"
@@ -958,7 +934,7 @@ func TestDvdJoinsParts(t *testing.T) {
 	if code != 200 || strings.Count(string(ms), "#EXT-X-MEDIA:TYPE=AUDIO") != 2 {
 		t.Fatalf("master %d (two DVD audio tracks expected):\n%s", code, ms)
 	}
-	code, pl := get(t, base+"video.m3u8")
+	code, pl := get(t, base+"f3/video.m3u8")
 	if code != 200 || !bytes.Contains(pl, []byte("#EXT-X-ENDLIST")) {
 		t.Fatalf("video playlist %d:\n%s", code, pl)
 	}
@@ -978,13 +954,13 @@ func TestDvdJoinsParts(t *testing.T) {
 	if total < 97 || total > 103 {
 		t.Fatalf("playlist covers %.1fs, want the whole 100 s film (not one part):\n%s", total, pl)
 	}
-	if s := m.lookup(testHash); s == nil || s.index != 3 || !strings.HasPrefix(s.input, "concat:") || strings.Count(s.input, "|") != 2 {
+	if s := m.lookup(testHash, 3); s == nil || s.index != 3 || !strings.HasPrefix(s.input, "concat:") || strings.Count(s.input, "|") != 2 {
 		t.Fatalf("session = %+v", s)
 	}
 
 	check := func(i int) {
 		t.Helper()
-		code, seg := get(t, base+names[i])
+		code, seg := get(t, base+"f3/"+names[i])
 		if code != 200 || len(seg) == 0 {
 			t.Fatalf("segment %d: status %d len %d", i, code, len(seg))
 		}
@@ -1016,7 +992,7 @@ func TestDvdJoinsParts(t *testing.T) {
 
 	// audio tracks come from the joined stream too: track 0 is 440 Hz, track 1 is 880 Hz
 	for tr, want := range []float64{440, 880} {
-		_, apl := get(t, fmt.Sprintf("%saudio/%d.m3u8", base, tr))
+		_, apl := get(t, fmt.Sprintf("%sf3/audio/%d.m3u8", base, tr))
 		var anames []string
 		for _, line := range strings.Split(string(apl), "\n") {
 			if line != "" && !strings.HasPrefix(line, "#") {
@@ -1027,7 +1003,7 @@ func TestDvdJoinsParts(t *testing.T) {
 			t.Fatalf("audio %d playlist has %d segments, video %d:\n%s", tr, len(anames), nseg, apl)
 		}
 		for _, i := range []int{1, nseg / 2, nseg - 3} { // second, middle and last part
-			code, seg := get(t, base+"audio/"+anames[i])
+			code, seg := get(t, base+"f3/audio/"+anames[i])
 			if code != 200 || len(seg) == 0 {
 				t.Fatalf("audio %d segment %d: %d", tr, i, code)
 			}

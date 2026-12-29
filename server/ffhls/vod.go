@@ -997,10 +997,10 @@ func writePlaylist(w http.ResponseWriter, b []byte) {
 	_, _ = w.Write(b)
 }
 
-// lookup finds the running session of a torrent and marks it as used.
-func (m *Manager) lookup(hash string) *session {
+// lookup finds the running session of a file and marks it as used.
+func (m *Manager) lookup(hash string, index int) *session {
 	m.mu.Lock()
-	s := m.sessions[hash]
+	s := m.sessions[sessionKey{hash, index}]
 	m.mu.Unlock()
 	if s != nil {
 		s.touch()
@@ -1008,23 +1008,19 @@ func (m *Manager) lookup(hash string) *session {
 	return s
 }
 
-// Video serves /gst/{hash}/video.m3u8, the video rendition of a file with several audio
+// serveVideo serves video.m3u8, the video rendition of a file with several audio
 // tracks or with subtitles.
-func (m *Manager) Video(w http.ResponseWriter, r *http.Request, hash string) {
-	m.logReq(r)
-	s := m.lookup(hash)
-	if s == nil || s.plan == nil {
+func (s *session) serveVideo(w http.ResponseWriter, r *http.Request) {
+	if s.plan == nil {
 		http.NotFound(w, r)
 		return
 	}
 	writePlaylist(w, s.plan.playlistFor("seg/"))
 }
 
-// Audio serves /gst/{hash}/audio/{name}: "N.m3u8" (playlist of track N) or "N/00012.ts" (its segments).
-func (m *Manager) Audio(w http.ResponseWriter, r *http.Request, hash, name string) {
-	m.logReq(r)
-	s := m.lookup(hash)
-	if s == nil || s.plan == nil {
+// serveAudio serves audio/{name}: "N.m3u8" (playlist of track N) or "N/00012.ts" (its segments).
+func (m *Manager) serveAudio(w http.ResponseWriter, r *http.Request, s *session, name string) {
+	if s.plan == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -1150,12 +1146,10 @@ func (m *Manager) subWindowFile(s *session, n, w int) ([]byte, error) {
 	return data, nil
 }
 
-// Sub serves /gst/{hash}/subs/{name}: "N.m3u8" (playlist of subtitle stream N) or
+// serveSub serves subs/{name}: "N.m3u8" (playlist of subtitle stream N) or
 // "N/W.vtt" (WebVTT piece W of it).
-func (m *Manager) Sub(w http.ResponseWriter, r *http.Request, hash, name string) {
-	m.logReq(r)
-	s := m.lookup(hash)
-	if s == nil || s.plan == nil {
+func (m *Manager) serveSub(w http.ResponseWriter, r *http.Request, s *session, name string) {
+	if s.plan == nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -1184,7 +1178,7 @@ func (m *Manager) Sub(w http.ResponseWriter, r *http.Request, hash, name string)
 	data, err := m.subWindowFile(s, n, win)
 	if err != nil {
 		// an empty piece keeps the player going; it is not stored, so the next request tries again
-		log.Printf("ffhls: %s: %v", hash, err)
+		log.Printf("ffhls: %s: %v", s.hash, err)
 		data = []byte("WEBVTT\n\n")
 	}
 	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")

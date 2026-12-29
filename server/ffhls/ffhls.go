@@ -69,6 +69,8 @@ type Config struct {
 	AdaptAfter time.Duration
 	// StartTimeout is how long master.m3u8 waits for the first segment. Default 90s.
 	StartTimeout time.Duration
+	// MaxSessions is how many files can be transcoded at the same time. Default 3.
+	MaxSessions int
 	// ExtraDirs are searched for ffmpeg after PATH and the executable's folder;
 	// the first writable one is also where a missing ffmpeg is downloaded to.
 	ExtraDirs []string
@@ -99,7 +101,8 @@ type Manager struct {
 	dlState  string // "", "downloading", "failed: ..."
 	startMu  sync.Mutex
 	mu       sync.Mutex
-	sessions map[string]*session
+	sessions map[sessionKey]*session
+	seq      int // numbers the session folders, guarded by startMu
 	stopJan  chan struct{}
 }
 
@@ -117,6 +120,7 @@ type session struct {
 	done     bool
 	err      error
 	stderr   *tailBuffer
+	viewers  map[string]bool // devices watching this file, guarded by mu
 
 	// seekable (VOD) mode, see vod.go
 	plan                 *vodPlan
@@ -147,10 +151,13 @@ func New(cfg Config) *Manager {
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = 90 * time.Second
 	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 3
+	}
 	if cfg.Dir == "" {
 		cfg.Dir = envOr("FFHLS_DIR", filepath.Join(os.TempDir(), "ffhls"))
 	}
-	m := &Manager{cfg: cfg, sessions: map[string]*session{}, stopJan: make(chan struct{})}
+	m := &Manager{cfg: cfg, sessions: map[sessionKey]*session{}, stopJan: make(chan struct{})}
 	m.removeStaleDirs()
 	go m.janitor()
 	return m
@@ -179,24 +186,28 @@ func (m *Manager) Stop() {
 	}
 	m.mu.Lock()
 	all := m.sessions
-	m.sessions = map[string]*session{}
+	m.sessions = map[sessionKey]*session{}
 	m.mu.Unlock()
 	for _, s := range all {
 		s.stop()
 	}
 }
 
-// Remove stops the session of a torrent. It reports whether one existed.
+// Remove stops every session of a torrent. It reports whether one existed.
 func (m *Manager) Remove(hash string) bool {
+	var found []*session
 	m.mu.Lock()
-	s := m.sessions[hash]
-	delete(m.sessions, hash)
-	m.mu.Unlock()
-	if s == nil {
-		return false
+	for k, s := range m.sessions {
+		if k.hash == hash {
+			delete(m.sessions, k)
+			found = append(found, s)
+		}
 	}
-	s.stop()
-	return true
+	m.mu.Unlock()
+	for _, s := range found {
+		s.stop()
+	}
+	return len(found) > 0
 }
 
 func (m *Manager) logReq(r *http.Request) {
@@ -223,20 +234,20 @@ func (m *Manager) janitor() {
 		case <-m.stopJan:
 			return
 		case <-t.C:
-			var stale []string
+			var stale []*session
 			m.mu.Lock()
-			for h, s := range m.sessions {
+			for _, s := range m.sessions {
 				s.mu.Lock()
 				idle := time.Since(s.lastUsed)
 				s.mu.Unlock()
 				if idle > m.cfg.IdleTimeout {
-					stale = append(stale, h)
+					stale = append(stale, s)
 				}
 			}
 			m.mu.Unlock()
-			for _, h := range stale {
-				log.Printf("ffhls: stopping idle session %s", h)
-				m.Remove(h)
+			for _, s := range stale {
+				log.Printf("ffhls: stopping idle session %s index=%d", s.hash, s.index)
+				m.drop(s)
 			}
 		}
 	}
@@ -626,7 +637,7 @@ func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		item := map[string]any{
 			"hash": s.hash, "index": s.index, "audio": s.audio,
-			"done": done, "segments": segs, "idle": idle,
+			"done": done, "segments": segs, "idle": idle, "viewers": s.viewerList(),
 			"age":           time.Since(s.started).Round(time.Second).String(),
 			"ffmpeg_stderr": tailOf(s.stderr.String(), 3500),
 		}
@@ -665,7 +676,8 @@ func (m *Manager) Status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"sessions": list, "ffmpeg_starts": starts, "recent_requests": reqs})
 }
 
-// RemoveHandler answers /gst/remove?hash=
+// RemoveHandler answers /gst/remove?hash=. The player sends it when its list of files
+// is closed, so only what no other device is watching is stopped.
 func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
 	m.logReq(r)
 	hash := r.URL.Query().Get("hash")
@@ -676,31 +688,34 @@ func (m *Manager) RemoveHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hash is required", http.StatusBadRequest)
 		return
 	}
-	m.Remove(hash)
+	m.release(hash, clientID(r), -1)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, "ok")
 }
 
-// Master answers /gst/{hash}/master.m3u8?index=&audio= and starts ffmpeg when
+// master answers /gst/{hash}/master.m3u8?index=&audio= and starts ffmpeg when
 // needed. It waits until the first segment exists.
-func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
+func (m *Manager) master(w http.ResponseWriter, r *http.Request, hash string) {
 	m.logReq(r)
 	q := r.URL.Query()
 	index := atoiDefault(q.Get("index"), 1)
 	audio := atoiDefault(q.Get("audio"), 0)
 
-	s, err := m.session(hash, index, audio)
+	client := clientID(r)
+	s, err := m.session(hash, index, audio, client)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	s.touch()
+	s.watchedBy(client)
+	folder := fmt.Sprintf("f%d/", s.index)
 
 	if s.plan != nil {
 		if s.hasMaster() {
-			writePlaylist(w, s.multivariant())
+			writePlaylist(w, prefixURIs(s.multivariant(), folder))
 		} else {
-			writePlaylist(w, s.plan.playlist())
+			writePlaylist(w, prefixURIs(s.plan.playlist(), folder))
 		}
 		return
 	}
@@ -709,9 +724,7 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 	playlist := filepath.Join(s.dir, "index.m3u8")
 	for {
 		if data, err := os.ReadFile(playlist); err == nil && bytes.Contains(data, []byte("#EXTINF")) {
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(fixPlaylist(data))
+			writePlaylist(w, prefixURIs(fixPlaylist(data), folder))
 			return
 		}
 		if done, derr := s.finished(); done {
@@ -722,7 +735,7 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 			if tail := s.stderr.String(); tail != "" {
 				msg += "\n" + tail
 			}
-			m.Remove(hash)
+			m.drop(s)
 			http.Error(w, msg, http.StatusBadGateway)
 			return
 		}
@@ -738,18 +751,9 @@ func (m *Manager) Master(w http.ResponseWriter, r *http.Request, hash string) {
 	}
 }
 
-// File serves init.mp4, segments, and playlist refreshes below /gst/{hash}/.
-// name is the path after the hash, e.g. "init.mp4" or "seg/00001.m4s".
-func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string) {
-	m.logReq(r)
-	m.mu.Lock()
-	s := m.sessions[hash]
-	m.mu.Unlock()
-	if s == nil {
-		http.NotFound(w, r)
-		return
-	}
-	s.touch()
+// serveFile serves init.mp4, segments, and playlist refreshes of a session.
+// name is the path after the file folder, e.g. "init.mp4" or "seg/00001.ts".
+func (m *Manager) serveFile(w http.ResponseWriter, r *http.Request, s *session, name string) {
 
 	if s.plan != nil {
 		base := strings.TrimSuffix(path.Base(name), ".ts")
@@ -813,7 +817,7 @@ func (m *Manager) File(w http.ResponseWriter, r *http.Request, hash, name string
 
 // ---------------------------------------------------------------- sessions
 
-func (m *Manager) session(hash string, index, audio int) (*session, error) {
+func (m *Manager) session(hash string, index, audio int, client string) (*session, error) {
 	if !validHash(hash) {
 		return nil, errors.New("bad hash")
 	}
@@ -835,17 +839,20 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		}
 	}
 
+	// this device has moved on from whatever else of this torrent it was watching
+	m.release(hash, client, index)
+
 	m.mu.Lock()
-	old := m.sessions[hash]
+	old := m.sessions[sessionKey{hash, index}]
 	m.mu.Unlock()
 	if old != nil {
 		done, derr := old.finished()
 		// A session that ended cleanly keeps its complete output, so reuse it.
-		// Only a failed one (or one for another file/audio track) is restarted.
-		if old.index == index && old.audio == audio && (!done || derr == nil) {
+		// Only a failed one (or one for another audio track) is restarted.
+		if old.audio == audio && (!done || derr == nil) {
 			return old, nil
 		}
-		m.Remove(hash)
+		m.drop(old)
 	}
 
 	base := ""
@@ -870,8 +877,11 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		log.Printf("ffhls: %s is a DVD title set: %d parts joined into one film", hash, len(dvd))
 	}
 
-	dir := filepath.Join(m.cfg.Dir, hash)
-	_ = os.RemoveAll(dir)
+	m.makeRoom()
+	// every session gets a folder of its own, so that one being closed cannot delete
+	// the files of the one that replaces it
+	m.seq++
+	dir := filepath.Join(m.cfg.Dir, hash, fmt.Sprintf("%d-%d", index, m.seq))
 	if err := os.MkdirAll(filepath.Join(dir, "seg"), 0o755); err != nil {
 		return nil, err
 	}
@@ -942,7 +952,7 @@ func (m *Manager) session(hash string, index, audio int) (*session, error) {
 		s.mu.Unlock()
 	}()
 	m.mu.Lock()
-	m.sessions[hash] = s
+	m.sessions[sessionKey{hash, index}] = s
 	m.mu.Unlock()
 	m.reqMu.Lock()
 	m.starts++
@@ -969,7 +979,7 @@ func (m *Manager) startVod(hash string, index, audio int, dir, input string, inf
 	}
 	go m.vodGovernor(s, gctx)
 	m.mu.Lock()
-	m.sessions[hash] = s
+	m.sessions[sessionKey{hash, index}] = s
 	m.mu.Unlock()
 	return s, nil
 }

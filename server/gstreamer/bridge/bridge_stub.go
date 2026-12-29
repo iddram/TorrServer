@@ -52,25 +52,11 @@ func SetupRoute(route gin.IRouter) {
 	route.GET("/gst/echo", gin.WrapF(manager.Echo))
 	route.GET("/gst/remove", gin.WrapF(manager.RemoveHandler))
 	route.GET("/gst/status", gin.WrapF(manager.Status))
-	route.GET("/gst/:hash/master.m3u8", func(c *gin.Context) {
-		manager.Master(c.Writer, c.Request, c.Param("hash"))
+	// everything of a viewing: master.m3u8, heartbeat and, one folder per file, its
+	// playlists and segments (see ffhls.Serve)
+	route.GET("/gst/:hash/*path", func(c *gin.Context) {
+		manager.Serve(c.Writer, c.Request, c.Param("hash"), c.Param("path"))
 	})
-	route.GET("/gst/:hash/video.m3u8", func(c *gin.Context) {
-		manager.Video(c.Writer, c.Request, c.Param("hash"))
-	})
-	route.GET("/gst/:hash/audio/*name", func(c *gin.Context) {
-		manager.Audio(c.Writer, c.Request, c.Param("hash"), c.Param("name"))
-	})
-	route.GET("/gst/:hash/subs/*name", func(c *gin.Context) {
-		manager.Sub(c.Writer, c.Request, c.Param("hash"), c.Param("name"))
-	})
-	route.GET("/gst/:hash/init.mp4", func(c *gin.Context) {
-		manager.File(c.Writer, c.Request, c.Param("hash"), "init.mp4")
-	})
-	route.GET("/gst/:hash/seg/*segment", func(c *gin.Context) {
-		manager.File(c.Writer, c.Request, c.Param("hash"), "seg"+c.Param("segment"))
-	})
-	route.GET("/gst/:hash/heartbeat", func(c *gin.Context) { c.Status(http.StatusOK) })
 }
 
 func BuiltIn() bool { return false }

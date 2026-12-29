@@ -69,6 +69,12 @@
   `ffmpeg.exe` (рядом с собой) или берёт его из PATH / из папки с сервером. При первом запуске Windows спросит про
   доступ к сети: нужно разрешить для частной сети, иначе другие устройства не достучатся. Пауза ffmpeg и замер
   нагрузки работают через `NtSuspendProcess` и `GetProcessTimes`.
+- Несколько устройств: у каждого файла своя сессия (номер файла есть в адресах, `/gst/<hash>/f3/...`), поэтому
+  разные серии одной раздачи идут на разных устройствах одновременно. Устройства различаются по IP-адресу; одно
+  устройство смотрит один файл раздачи. Закрытие списка файлов (`/gst/remove`) останавливает только то, что не
+  смотрит никто другой. Одновременно не больше трёх просмотров: при четвёртом закрывается тот, к которому дольше
+  всего не было запросов. Один и тот же файл на двух устройствах делит одну сессию, это рассчитано на переход с
+  устройства на устройство, а не на одновременный просмотр с разных мест.
 - Диагностика: `/gst/status` показывает сессии, план сегментов, текущую высоту картинки, время запуска
   (`startup`), вывод ffmpeg и последние запросы.
 - ffmpeg скачивается автоматически при первом запуске (для Android arm64 из релиза `ffmpeg-android` этого
@@ -130,6 +136,12 @@ AC3 audio in MKV, old xvid/divx video in AVI.
   measuring its CPU use go through `NtSuspendProcess` and `GetProcessTimes`.
 - Cut times: ffmpeg older than 6.0 compares the segment muxer's times with absolute timestamps, newer versions with the
   first packet; the server checks the version of the ffmpeg it runs and adapts.
+- Several devices: every file has a session of its own (the file number is part of its addresses,
+  `/gst/<hash>/f3/...`), so different episodes of one torrent play on different devices at the same time. Devices
+  are told apart by IP address; a device watches one file of a torrent at a time. Closing the file list
+  (`/gst/remove`) only stops what no other device is watching. At most three viewings run at once: a fourth one
+  closes the longest idle. The same file on two devices shares one session, which is meant for moving from one
+  device to another, not for watching at two different positions.
 - Diagnostics: `/gst/status` shows sessions, the segment plan, the current picture height, startup timings
   (`startup`), ffmpeg output and recent requests.
 - ffmpeg is downloaded automatically on first start (Android arm64: the `ffmpeg-android` release of this repo;
